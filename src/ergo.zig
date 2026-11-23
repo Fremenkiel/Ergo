@@ -36,7 +36,7 @@ pub const Ergo = struct {
     pub fn init(allocator: Allocator, io: Io, config: *Config, os_user: []const u8) !*@This() {
         var ch_client = ChClient.init(allocator, io, .{
             .host = config.clickhouse.host,
-            .port = config.clickhouse.port,
+            .port = config.clickhouse.port.?,
             .database = config.clickhouse.database,
             .username = config.clickhouse.user,
             .password = config.clickhouse.password,
@@ -77,7 +77,7 @@ pub const Ergo = struct {
         &ch_client,
         &pg_client,
         &conn_manager,
-        config.replication.flush_interval_ms,
+        config.replication.flush_interval_ms.?,
         barrier_prt,
         );
 

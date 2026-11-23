@@ -225,6 +225,7 @@ pub fn attemptConnection(io: Io, host: []const u8, port: ?u16) !Io.net.Stream {
 fn isUnix(host: []const u8) bool {
     if (host.len < 1) return false;
     if (host[0] == '/') return true;
+    if (std.mem.startsWith(u8, host, "./")) return true;
     if (std.mem.startsWith(u8, host, "unix://")) return true;
 
     return false;

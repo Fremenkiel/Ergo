@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const fmt = std.fmt;
 const mem = std.mem;
@@ -171,7 +172,9 @@ pub fn parseArgs(allocator: Allocator, argv: Args) ParseArgsError!CliArgs {
             if (!mem.startsWith(u8, opt, "--")) return ParseArgsError.UnexpectedArgument;
 
             const option = meta.stringToEnum(Options, opt[2..]) orelse {
+                if (!builtin.is_test) {
                 std.log.err("unknown option: {s}", .{ a });
+                }
                 return ParseArgsError.UnknownOption;
             };
 

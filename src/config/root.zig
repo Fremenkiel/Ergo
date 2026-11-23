@@ -25,23 +25,23 @@ pub const Config = struct {
         database:       []const u8 = "",
         user:           []const u8 = "",
         password:       []const u8 = "",
-        sslmode:        SslMode = undefined,
+        sslmode:        SslMode = .off,
         slot:           []const u8 = "",
         publication:    []const u8 = "",
     };
 
     const ClickhouseConfig = struct {
         host:       []const u8 = "",
-        port:       u16 = undefined,
+        port:       ?u16 = null,
         database:   []const u8 = "",
         user:       []const u8 = "",
         password:   []const u8 = "",
-        secure:     bool = undefined,
+        secure:     bool = false,
     };
 
     const ReplicationConfig = struct {
-        batch_size:         u16 = undefined,
-        flush_interval_ms:  u16 = undefined,
+        batch_size:         ?u16 = null,
+        flush_interval_ms:  ?u16 = null,
     };
 
     pub fn init(allocator: Allocator) Allocator.Error!*@This() {
@@ -101,7 +101,7 @@ pub const SslMode = union(enum) {
     }
 };
 
-const LoadError = cli.ParseArgsError || toml.LoadTomlError || env.ApplyEnvError;
+const LoadError = cli.ParseArgsError || toml.LoadTomlError || env.ApplyEnvError || validator.ValidateError;
 
 pub fn load(allocator: Allocator, io: Io, conf: *Config, argv: Args, environ_map: *Environ.Map) LoadError!void {
     const args = try cli.parseArgs(allocator, argv);
@@ -141,7 +141,7 @@ test "load: ensure toml read" {
 
     try load(allocator, io, conf, argv, &env_map);
 
-    try testing.expectEqualSlices(u8, "localhost", conf.postgres.host);
+    try testing.expectEqualSlices(u8, "/tmp/pg/sock", conf.postgres.host);
     try testing.expectEqual(null, conf.postgres.port);
     try testing.expectEqualSlices(u8, "db", conf.postgres.database);
     try testing.expectEqualSlices(u8, "db_rw", conf.postgres.user);
@@ -384,5 +384,5 @@ test "load: ensure correct validation" {
 
     conf.* = .{};
 
-    try load(allocator, io, conf, argv, &env_map);
+    try testing.expectEqual(validator.ValidateError.InvalidPostgresHost, load(allocator, io, conf, argv, &env_map));
 }
