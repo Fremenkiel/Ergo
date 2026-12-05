@@ -9,13 +9,13 @@ const assert = std.debug.assert;
 const pg = @import("pg");
 const types = @import("types");
 // todo: refactor (kevin)
-const _pg_client = @import("pg_client.zig");
+const pg_client = @import("pg_client.zig");
 const test_hooks = @import("test_hooks.zig");
 
 const ChClient = @import("ch_client.zig").ChClient;
 const ConnectionManager = @import("connection_manager.zig").ConnectionManager;
-const PgClient = _pg_client.PgClient;
-const PgClientError = _pg_client.PgClientError;
+const PgClient = pg_client.PgClient;
+const PgClientError = pg_client.PgClientError;
 
 pub const sync_marker_str = "SYNC_MARKER_REACHED";
 pub const submit_marker_str = "CH_DATA_SUBMITTED_MARKER";
@@ -41,7 +41,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
         io: Io,
 
         ch_client: *StreamChClient,
-        pg_client: *StreamPgClient,
+        postgres_client: *StreamPgClient,
         connection_manager: *StreamConnectionManager,
 
         duration: Io.Duration,
@@ -57,7 +57,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
         allocator: mem.Allocator,
         io: Io,
         ch_client: *StreamChClient,
-        pg_client: *StreamPgClient,
+        postgres_client: *StreamPgClient,
         connection_manager: *StreamConnectionManager,
         duration: ?i64,
         barrier: ?*test_hooks.TransactionReceivedBarrier
@@ -69,7 +69,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
                 .last_write_timestamp = Io.Clock.real.now(io),
                 .ch_client = ch_client,
                 .connection_manager = connection_manager,
-                .pg_client = pg_client,
+                .postgres_client = postgres_client,
                 .transaction_received_barrier = barrier,
             };
         }
@@ -77,19 +77,22 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
         pub fn deinit(self: *@This()) void {
             self.log_array.clearAndFree(self.allocator);
             self.log_array.deinit(self.allocator);
+
+            self.postgres_client.cancel();
+            self.postgres_client.deinit();
         }
 
-        pub fn startStreaming(self: *@This()) !void {
-            self.pg_client.startFlow(read_timeout_ms) catch {
+        pub fn startStreaming(self: *@This(), wal: []const u8) !void {
+            self.postgres_client.startFlow(wal, read_timeout_ms) catch {
                 try self.connection_manager.reportDisconnectAndWait();
-                try self.pg_client.reconnect();
+                try self.postgres_client.reconnect();
 
-                try self.pg_client.startFlow(read_timeout_ms);
+                try self.postgres_client.startFlow(wal, read_timeout_ms);
             };
         }
 
         pub fn endStreaming(self: *@This()) !void {
-            return self.pg_client.endFlow();
+            return self.postgres_client.endFlow();
         }
 
         pub fn stream(self: *@This(), shutdown_event: *Io.Event) !void {
@@ -106,7 +109,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
                             return;
                         },
                         .CopyData => {
-                            try self.pg_client.sendCopyDone();
+                            try self.postgres_client.sendCopyDone();
                             self.status = .CopyDone;
                         },
                         .Failed => {
@@ -117,7 +120,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
                     }
                 }
 
-                var response = self.pg_client.readWAL() catch |err| {
+                var response = self.postgres_client.readWAL() catch |err| {
                     switch (err) {
                         error.WouldBlock, error.Timeout => {
                             continue; 
@@ -125,7 +128,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
                         else => {
                             std.log.debug("Got error: {s}", .{@errorName(err)});
                             try self.connection_manager.reportDisconnectAndWait();
-                            try self.pg_client.reconnect();
+                            try self.postgres_client.reconnect();
                             // try self.pg_client.startFlow(read_timeout_ms);
                             std.log.info("connection regained\n", .{});
                             continue;
@@ -139,7 +142,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
                     }
                 }
 
-                switch (self.pg_client.server_status) {
+                switch (self.postgres_client.server_status) {
                     pg.packet.ServerPacket.XLogData => {
                         if (self.status != .CopyData) self.status = .CopyData;
                         

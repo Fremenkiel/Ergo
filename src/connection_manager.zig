@@ -4,6 +4,7 @@ const Io = std.Io;
 const mem = std.mem;
 
 const pg = @import("pg");
+const ssl = @import("ssl");
 
 pub const ConnectionStates = enum {
     streaming,
@@ -11,21 +12,34 @@ pub const ConnectionStates = enum {
 };
 
 pub const ConnectionManager = struct {
+    pub const PgConfig = struct {
+        host: []const u8,
+        port: ?u16,
+        sslmode: TLS = .off,
+        username: []const u8,
+        password: ?[]const u8,
+        database: []const u8,
+        timeout_ms: i32 = 500,
+        application_name: []const u8,
+
+        pub const TLS = ssl.TLS;
+    };
+
     allocator: mem.Allocator,
     io: Io,
 
-    opts: pg.PgConfig,
+    pg_config: PgConfig,
 
     mutex: Io.Mutex,
     cond_streaming: Io.Condition,
     cond_probing: Io.Condition,
     state: ConnectionStates,
 
-    pub fn init(allocator: mem.Allocator, io: Io, opts: pg.PgConfig) @This() {
+    pub fn init(allocator: mem.Allocator, io: Io, conf: PgConfig) @This() {
         return .{
             .allocator = allocator,
             .io = io,
-            .opts = opts,
+            .pg_config = conf,
             .mutex = .init,
             .cond_streaming = .init,
             .cond_probing = .init,
@@ -41,30 +55,32 @@ pub const ConnectionManager = struct {
         return backoff_ms;
     }
 
-    pub fn runProber(self: *@This()) !void {
+    pub fn runProber(self: *@This()) anyerror!void {
         var backoff_ms: u64 = 100;
         const max_backoff_ms: u64 = 10_000;
 
         while (true) {
-            try self.mutex.lock(self.io);
+            {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
 
-            while (self.state == .streaming) {
-                try self.cond_probing.wait(self.io, &self.mutex);
+                while (self.state == .streaming) {
+                    try self.cond_probing.wait(self.io, &self.mutex);
+                }
             }
-            self.mutex.unlock(self.io);
 
-            var conn = pg.Conn.init(self.io, self.allocator, self.opts) catch {
-                backoff_ms = try self.sleep(backoff_ms, max_backoff_ms);
-                continue;
-            };
-            errdefer conn.deinit();
+            {
+                var conn = pg.Conn.init(self.io, self.allocator, self.pg_config) catch {
+                    backoff_ms = try self.sleep(backoff_ms, max_backoff_ms);
+                    continue;
+                };
+                defer conn.deinit();
 
-            conn.auth() catch {
-                backoff_ms = try self.sleep(backoff_ms, max_backoff_ms);
-                continue;
-            };
-
-            conn.deinit();
+                conn.auth() catch {
+                    backoff_ms = try self.sleep(backoff_ms, max_backoff_ms);
+                    continue;
+                };
+            }
 
             try self.mutex.lock(self.io);
             self.state = .streaming;

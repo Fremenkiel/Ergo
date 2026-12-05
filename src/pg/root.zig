@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const ssl = @import("ssl");
+const TLS = ssl.TLS;
 
 pub const conn = @import("conn.zig");
 pub const packet = @import("packet.zig");
@@ -59,8 +60,6 @@ pub const PgConfig = struct {
     timeout_ms: i32 = 500,
     application_name: []const u8,
     startup_parameters: ?std.hash_map.StringHashMap([]const u8),
-
-    pub const TLS = ssl.TLS;
 };
 
 test "tests:beforeAll" {

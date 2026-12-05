@@ -4,23 +4,35 @@ const std = @import("std");
 const posix = std.posix;
 const Io = std.Io;
 const mem = std.mem;
+const net = std.Io.net;
+
 const assert = std.debug.assert;
 
 const phantom = @import("phantom");
 const Phantom = phantom.Phantom;
 
 const ssl = @import("ssl");
+const TLS = ssl.TLS;
 const SSL = ssl.SSL;
 const SSL_CTX = ssl.SSL_CTX;
 
-
 const Conn = @import("conn.zig").Conn;
-const PgConfig = @import("root.zig").PgConfig;
 const Reader = @import("reader.zig").Reader;
 const StartupMessage = @import("protocol.zig").StartupMessage;
 
 
 pub const Stream = struct {
+    pub const Config = struct {
+        host: []const u8,
+        port: ?u16,
+        tls: TLS = .off,
+
+        keepalive: bool = true,
+        keepalive_idle: ?u32 = 30,
+        keepalive_interval: ?u32 = 10,
+        keepalive_count: ?u32 = 3,
+    };
+
     io: Io,
 
     stream: Io.net.Stream,
@@ -29,12 +41,16 @@ pub const Stream = struct {
 
     ssl: ?SSL,
 
-    pub fn init(allocator: mem.Allocator, io: Io, opts: PgConfig) !Stream {
-        const io_stream = try attemptConnection(io, opts.host, opts.port);
+    pub fn init(allocator: mem.Allocator, io: Io, config: Config) !Stream {
+        const io_stream = try attemptConnection(io, config.host, config.port);
         errdefer io_stream.close(io);
 
-        if (isUnix(opts.host) == false) {
-            try setKeepalive(io_stream.socket.handle, opts);
+        if (isUnix(config.host) == false and config.keepalive == true) {
+            try setKeepalive(io_stream.socket.handle, .{
+                .keepalive_idle = config.keepalive_idle,
+                .keepalive_interval = config.keepalive_interval,
+                .keepalive_count = config.keepalive_count,
+            });
         }
 
         const buffer = try allocator.alloc(u8, 1028);
@@ -51,7 +67,7 @@ pub const Stream = struct {
             .io = io,
         };
 
-        if (opts.tls != .off)  {
+        if (config.tls != .off)  {
             // PostgreSQL TLS starts off as a plain connection which we upgrade
             try stream.writeStream(&.{ 0, 0, 0, 8, 4, 210, 22, 47 });
             var buf = [1]u8{0};
@@ -62,8 +78,8 @@ pub const Stream = struct {
 
             stream.ssl = try SSL.init(
                 allocator,
-                opts.host,
-                opts.tls,
+                config.host,
+                config.tls,
                 io_stream.socket.handle
             );
         }
@@ -80,7 +96,7 @@ pub const Stream = struct {
     }
 
     pub fn shutdown(self: *const @This(), how: ShutdownHow) !void {
-        return sockShutdown(self.stream.socket.handle, how);
+        return socketShutdown(self.stream.socket.handle, how);
     }
 
     fn writeStream(self: *@This(), data: []const u8) !void {
@@ -102,7 +118,9 @@ pub const Stream = struct {
         return self.writeStream(data);
     }
 
-    fn readStream(self: *@This(), buf: []u8) !usize {
+    pub const ReadStreamError = Io.Reader.Error || net.Stream.Reader.Error;
+
+    fn readStream(self: *@This(), buf: []u8) ReadStreamError!usize {
         var vecs: [1][]u8 = .{buf};
         var reader = self.stream.reader(self.io, &.{});
         const r = &reader.interface;
@@ -112,7 +130,9 @@ pub const Stream = struct {
         };
     }
 
-    pub fn read(self: *Stream, buf: []u8) !usize {
+    pub const ReadError = ssl.ReadError || ReadStreamError;
+
+    pub fn read(self: *Stream, buf: []u8) ReadError!usize {
         if (self.ssl) |*s| {
             return s.read(buf);
         }
@@ -120,8 +140,13 @@ pub const Stream = struct {
         return self.readStream(buf);
     }
 
+    pub const ReadWithTimeoutError = error{
+    Timeout,
+    UnexpectedPollEvent,
+    } || ReadError;
+
     // todo: redo with async select (kevin)
-    pub fn readWithTimeout(self: *@This(), buffer: []u8, timeout_ms: i32) !usize {
+    pub fn readWithTimeout(self: *@This(), buffer: []u8, timeout_ms: i32) ReadWithTimeoutError!usize {
         var fds = [_]std.posix.pollfd{
             .{ .fd = self.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
         };
@@ -129,23 +154,29 @@ pub const Stream = struct {
         const ready_count = try posix.poll(&fds, timeout_ms);
 
         if (ready_count == 0) {
-            return error.Timeout;
+            return ReadWithTimeoutError.Timeout;
         }
 
         if ((fds[0].revents & posix.POLL.IN) != 0) {
             return self.read(buffer);
         }
 
-        return error.UnexpectedPollEvent;
+        return ReadWithTimeoutError.UnexpectedPollEvent;
     }
 };
 
-fn setKeepalive(handle: posix.socket_t, opts: PgConfig) !void {
-    if (opts.keepalive == false) {
-        return;
-    }
+pub const KeepaliveConfig = struct {
+    keepalive_idle: ?u32 = 30,
+    keepalive_interval: ?u32 = 10,
+    keepalive_count: ?u32 = 3,
+};
+
+pub const KeepaliveError = error{
+} || posix.SetSockOptError;
+
+fn setKeepalive(handle: posix.socket_t, opts: KeepaliveConfig) KeepaliveError!void {
     const on: c_int = 1;
-    try setsockopt(handle, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&on));
+    try setSocketOptions(handle, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&on));
 
     const TCP = posix.TCP;
     const level = posix.IPPROTO.TCP;
@@ -159,31 +190,38 @@ fn setKeepalive(handle: posix.socket_t, opts: PgConfig) !void {
             null;
         if (optname) |name| {
             const v: c_int = @intCast(idle);
-            setsockopt(handle, level, name, std.mem.asBytes(&v)) catch {};
+            setSocketOptions(handle, level, name, std.mem.asBytes(&v)) catch {};
         }
     }
 
     if (opts.keepalive_interval) |intvl| {
         if (comptime @hasDecl(TCP, "KEEPINTVL")) {
             const v: c_int = @intCast(intvl);
-            setsockopt(handle, level, TCP.KEEPINTVL, std.mem.asBytes(&v)) catch {};
+            setSocketOptions(handle, level, TCP.KEEPINTVL, std.mem.asBytes(&v)) catch {};
         }
     }
 
     if (opts.keepalive_count) |cnt| {
         if (comptime @hasDecl(TCP, "KEEPCNT")) {
             const v: c_int = @intCast(cnt);
-            setsockopt(handle, level, TCP.KEEPCNT, std.mem.asBytes(&v)) catch {};
+            setSocketOptions(handle, level, TCP.KEEPCNT, std.mem.asBytes(&v)) catch {};
         }
     }
 }
 
-fn setsockopt(fd: posix.socket_t, level: i32, optname: u32, opt: []const u8) !void {
+fn setSocketOptions(fd: posix.socket_t, level: i32, optname: u32, opt: []const u8) posix.SetSockOptError!void {
     return posix.setsockopt(fd, level, optname, opt);
 }
 
 const ShutdownHow = enum { recv, send, both };
-fn sockShutdown(sock: posix.socket_t, how: ShutdownHow) !void {
+
+pub const SocketShutdownError = error{
+SocketNotConnected,
+SystemResources,
+Unexpected,
+};
+
+fn socketShutdown(sock: posix.socket_t, how: ShutdownHow) SocketShutdownError!void {
     const rc = posix.system.shutdown(sock, switch (how) {
         .recv => posix.system.SHUT.RD,
         .send => posix.system.SHUT.WR,
@@ -193,10 +231,10 @@ fn sockShutdown(sock: posix.socket_t, how: ShutdownHow) !void {
         .SUCCESS => return,
         .BADF => unreachable,
         .INVAL => unreachable,
-        .NOTCONN => return error.SocketNotConnected,
+        .NOTCONN => return SocketShutdownError.SocketNotConnected,
         .NOTSOCK => unreachable,
-        .NOBUFS => return error.SystemResources,
-        else => return error.Unexpected,
+        .NOBUFS => return SocketShutdownError.SystemResources,
+        else => return SocketShutdownError.Unexpected,
     }
 }
 
@@ -237,20 +275,21 @@ test "stream: connect to localhost" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const opts: PgConfig = .{
-        .port = 5432,
+    var stream = try Stream.init(allocator, io, .{
         .host = "localhost",
-        .database = "db",
-        .application_name = "Ergo test",
-        .startup_parameters = null 
-    };
-
-    var stream = try Stream.init(allocator, io, opts);
+        .port = 5432,
+        .tls = .off,
+    });
     defer stream.deinit(allocator);
 
     var buf: [4096]u8 = undefined;
 
-    try StartupMessage.write(allocator, &stream, opts);
+    try StartupMessage.write(allocator, &stream, .{
+        .username = "postgres",
+        .database = "db",
+        .application_name = "Ergo test",
+        .startup_parameters = null 
+    });
 
     _ = try stream.read(&buf);
 
@@ -273,20 +312,21 @@ test "stream: connect to socket" {
     const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
     defer allocator.free(socket);
 
-    const opts: PgConfig = .{
+    var stream = try Stream.init(allocator, io, .{
         .host = socket,
         .port = null,
-        .database = "db",
-        .application_name = "Ergo test",
-        .startup_parameters = null 
-    };
-
-    var stream = try Stream.init(allocator, io, opts);
+        .tls = .off
+    });
     defer stream.deinit(allocator);
 
     var buf: [4096]u8 = undefined;
 
-    try StartupMessage.write(allocator, &stream, opts);
+    try StartupMessage.write(allocator, &stream, .{
+        .username = "postgres",
+        .database = "db",
+        .application_name = "Ergo test",
+        .startup_parameters = null 
+    });
 
     _ = try stream.read(&buf);
 

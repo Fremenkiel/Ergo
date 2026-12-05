@@ -2,7 +2,6 @@ const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const Thread = std.Thread;
 const posix = std.posix;
 
 const Config = @import("config/root.zig").Config;
@@ -23,18 +22,32 @@ pub const Ergo = struct {
     io: Io,
 
     clickhouse_client: ChClient,
-    postgres_client: PgClient,
 
     streamer: WalStream,
 
-    prober_thread: Thread,
+    connection_manager: ConnectionManager,
+    transaction_received_barrier: test_hooks.TransactionReceivedBarrier = .{},
+    prober_future: ?Io.Future(anyerror!void) = null,
 
-    sigcall_future: ?Io.Future(void),
+    sigcall_future: ?Io.Future(void) = null,
 
     shutdown_event: Io.Event = .unset,
 
     pub fn init(allocator: Allocator, io: Io, config: *Config, os_user: []const u8) !*@This() {
-        var ch_client = ChClient.init(allocator, io, .{
+        // Initialize in place: the clients contain self-references, and the
+        // streamer and background tasks retain pointers into this allocation.
+        const ergo = try allocator.create(Ergo);
+        errdefer allocator.destroy(ergo);
+
+        ergo.* = .{
+            .allocator = allocator,
+            .io = io,
+            .clickhouse_client = undefined,
+            .connection_manager = undefined,
+            .streamer = undefined,
+        };
+
+        ergo.clickhouse_client = ChClient.init(allocator, io, .{
             .host = config.clickhouse.host,
             .port = config.clickhouse.port.?,
             .database = config.clickhouse.database,
@@ -43,49 +56,52 @@ pub const Ergo = struct {
             .application_name = application_name,
         }, os_user);
 
-        try ch_client.connect();
+        errdefer ergo.clickhouse_client.deinit();
+        try ergo.clickhouse_client.connect();
 
         // implement these
         _ = config.replication.batch_size;
 
         // todo: redo this (Kevin)
-        const pg_config: PgConfig = .{
+        // const pg_config: PgConfig = ;
+
+        var postgres_client = try PgClient.init(allocator, io, .{
             .host = config.postgres.host,
             .port = config.postgres.port,
             .database = config.postgres.database,
             .username = config.postgres.user,
             .password = config.postgres.password,
-            .wal = config.postgres.slot,
             .application_name = application_name,
             .timeout_ms = 10_000,
-            .startup_parameters = null
-        };
+            .tls = config.postgres.sslmode
+        });
+        errdefer postgres_client.deinit();
 
-        var pg_client = try PgClient.init(allocator, io, pg_config);
+        ergo.connection_manager = ConnectionManager.init(allocator, io, .{
+            .host = config.postgres.host,
+            .port = config.postgres.port,
+            .database = config.postgres.database,
+            .username = config.postgres.user,
+            .password = config.postgres.password,
+            .application_name = application_name,
+            .timeout_ms = 10_000,
+            .tls = config.postgres.sslmode
+        });
 
-        var conn_manager = ConnectionManager.init(allocator, io, pg_config);
-
-        var barrier: test_hooks.TransactionReceivedBarrier = .{};
-
-        const barrier_prt = if(config.test_pause_at) |test_pause_at| switch (test_pause_at) {
-            .transaction_received_before_enqueue => &barrier,
+        const barrier_ptr = if (config.test_pause_at) |test_pause_at| switch (test_pause_at) {
+            .transaction_received_before_enqueue => &ergo.transaction_received_barrier,
         } else null;
 
-        const streamer = WalStream.init(
-        allocator,
-        io,
-        &ch_client,
-        &pg_client,
-        &conn_manager,
-        config.replication.flush_interval_ms.?,
-        barrier_prt,
+        ergo.streamer = WalStream.init(
+            allocator,
+            io,
+            &ergo.clickhouse_client,
+            postgres_client,
+            &ergo.connection_manager,
+            config.replication.flush_interval_ms.?,
+            barrier_ptr,
         );
-
-        const prober_thread = try Thread.spawn(
-        .{}, 
-        ConnectionManager.runProber, 
-        .{ &conn_manager }
-        );
+        errdefer ergo.streamer.deinit();
 
         var mask = posix.sigemptyset();
         posix.sigaddset(&mask, .INT);
@@ -93,21 +109,15 @@ pub const Ergo = struct {
 
         posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
 
-        var ergo = try allocator.create(Ergo);
-
-        ergo.* = .{
-            .allocator = allocator,
-            .io = io,
-            .clickhouse_client = ch_client,
-            .postgres_client = pg_client,
-            .streamer = streamer,
-            .prober_thread = prober_thread,
-            .sigcall_future = null,
+        ergo.prober_future = try io.concurrent(ConnectionManager.runProber, .{&ergo.connection_manager});
+        errdefer if (ergo.prober_future) |*future| {
+            future.cancel(io) catch {};
         };
 
         ergo.sigcall_future = try io.concurrent(waitForSignal, .{ ergo, mask });
+        errdefer if (ergo.sigcall_future) |*future| future.cancel(io);
 
-        try ergo.streamer.startStreaming();
+        try ergo.streamer.startStreaming(config.postgres.slot);
 
         return ergo;
     }
@@ -115,20 +125,19 @@ pub const Ergo = struct {
     pub fn deinit(self: *@This()) void {
         self.streamer.endStreaming() catch |err| std.log.err("Error: An error occurred while ending stream: {s}\n", .{ @errorName(err) });
 
-        self.prober_thread.detach();
+        if (self.prober_future) |*future| {
+            future.cancel(self.io) catch {};
+            self.prober_future = null;
+        }
 
         if (self.sigcall_future) |*fut| {
             fut.cancel(self.io);
             self.sigcall_future = null;
         }
 
-        defer self.streamer.deinit();
-
-        defer self.postgres_client.deinit();
-        defer self.postgres_client.cancel();
-
-        defer self.clickhouse_client.disconnect();
-        defer self.clickhouse_client.deinit();
+        self.streamer.deinit();
+        self.clickhouse_client.disconnect();
+        self.clickhouse_client.deinit();
 
         self.allocator.destroy(self);
     }

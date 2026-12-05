@@ -3,11 +3,13 @@ const builtin = @import("builtin");
 
 const os = std.os;
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
 
 const phantom = @import("phantom");
 
+const ssl = @import("ssl");
 const protocol = @import("protocol.zig");
 const root = @import("root.zig");
 const types = @import("types.zig");
@@ -15,10 +17,9 @@ const types = @import("types.zig");
 const Auth = @import("auth.zig").Auth;
 const Error = @import("error.zig").Error;
 const Message = @import("reader.zig").Message;
-const PgConfig = root.PgConfig;
-const PgError = root.PgError;
 const Reader = @import("reader.zig").Reader;
 const Stream = @import("stream.zig").Stream;
+const SASL = @import("sasl.zig").SASL;
 
 const sendTerminate = @import("stream.zig").sendTerminate;
 
@@ -36,6 +37,20 @@ pub const State = enum {
 };
 
 pub const Conn = struct {
+    pub const Config = struct {
+        host: []const u8,
+        port: ?u16,
+        read_buffer: ?u16 = null,
+        tls: ssl.TLS = .off,
+        timeout_ms: i32,
+
+        username: []const u8,
+        password: ?[]const u8,
+        database: []const u8,
+        application_name: []const u8,
+        startup_parameters: ?std.hash_map.StringHashMap([]const u8),
+    };
+
     // If we get a postgreSQL error, this will be set.
     err: ?Error,
 
@@ -55,26 +70,19 @@ pub const Conn = struct {
 
     io: Io,
 
-    opts: PgConfig,
-
-    pub const QueryOpts = struct {
-        timeout_ms: ?i32 = null,
-        column_names: bool = true,
-
-        allocator: ?mem.Allocator = null,
-
-        // When not null, the prepared statement will be cached and re-used
-        // by subsequent queries using the same name.
-        cache_name: ?[]const u8 = null,
-    };
+    config: Config,
 
     // todo: redo this (Kevin)
     // I don't like the config
-    pub fn init(io: Io, allocator: mem.Allocator, opts: PgConfig) !@This() {
-        var stream = try Stream.init(allocator, io, opts);
+    pub fn init(io: Io, allocator: mem.Allocator, config: Config) !@This() {
+        var stream = try Stream.init(allocator, io, .{
+            .host = config.host,
+            .port = config.port,
+            .tls = config.tls,
+        });
         errdefer stream.deinit(allocator);
 
-        const reader = try Reader.init(allocator, opts.read_buffer orelse 4096, stream);
+        const reader = try Reader.init(allocator, config.read_buffer orelse 4096, stream);
         errdefer reader.deinit();
 
         return .{
@@ -85,7 +93,7 @@ pub const Conn = struct {
             .state = .idle,
             .allocator = allocator,
             .io = io,
-            .opts = opts,
+            .config = config,
         };
     }
 
@@ -103,18 +111,58 @@ pub const Conn = struct {
         self.stream.deinit(self.allocator);
     }
 
-    pub fn auth(self: *@This()) !void {
-        var conn_auth = Auth.init(self.allocator, self.io, &self.reader, self.opts);
+    pub const AuthError = error{
+    UnableToAuthenticate,
+    UnexpectedDBMessage,
+    } || SaslAuthError || Md5PasswordAuthError || PasswordAuthError || Reader.NextError || protocol.AuthenticationRequestError;
 
-        conn_auth.auth() catch |err| {
-            if (!builtin.is_test) {
-                std.log.err("auth error: {s}", .{@errorName(err)});
-            }
-            if (conn_auth.err_data) |err_data| {
-                return self.setErr(err_data);
-            }
-            return PgError.UnexpectedDBMessage;
+    pub fn auth(self: *@This()) AuthError!void {
+        try self.reader.startFlow(self.config.timeout_ms);
+
+        // ignore errors on endFlow, because it's troublesome to handle, and only
+        // something really bad (like OOM) can happen, and that'll surface again
+        // as soon as the app tries to use the connection.
+        defer self.reader.endFlow() catch |err| {
+            std.debug.print("Error: unable to end flow: {s}\n", .{@errorName(err)});
         };
+
+        // write our startup message
+        try protocol.StartupMessage.write(self.allocator, &self.reader.stream, .{
+            .username = self.config.username,
+            .database = self.config.database,
+            .application_name = self.config.application_name,
+            .startup_parameters = self.config.startup_parameters
+        });
+
+        const init_msg = try self.reader.next();
+        switch (init_msg.type) {
+            'R' => {},
+            'E' => {
+                return self.setErr(init_msg.data);
+            },
+            else => return AuthError.UnexpectedDBMessage,
+        }
+
+        switch (try protocol.AuthenticationRequest.parse(init_msg.data)) {
+            .ok => return,
+            .sasl => |sasl| try self.saslAuth(sasl),
+            .md5 => |salt| try self.md5PasswordAuth(salt),
+            .password => try self.passwordAuth(),
+        }
+
+        const final_msg = try self.reader.next();
+        switch (final_msg.type) {
+            'R' => {},
+            'E' => {
+                return self.setErr(final_msg.data);
+            },
+            else => return AuthError.UnexpectedDBMessage,
+        }
+
+        switch (try protocol.AuthenticationRequest.parse(final_msg.data)) {
+            .ok => return,
+            else => return AuthError.UnexpectedDBMessage,
+        }
 
         while (true) {
             const msg = try self.read();
@@ -126,6 +174,89 @@ pub const Conn = struct {
                 else => return self.unexpectedDBMessage(),
             }
         }
+    }
+
+    const SaslAuthOpts = struct {
+        request: protocol.AuthenticationRequest.SASL,
+    };
+
+    const SaslAuthError = error{
+    UnexpectedSha,
+    UnableToAuthenticate,
+    InvalidSASLFlow,
+    } || Reader.NextError || SetErrError
+    || protocol.SASLInitialResponseError || protocol.AuthenticationSASLContinueError || protocol.SASLResponseError || protocol.AuthenticationSASLFinalError
+    || SASL.Error || SASL.ServerResponseError || SASL.ClientFinalMessageError || SASL.VerifyServerFinalError;
+
+    fn saslAuth(self: *@This(), request: protocol.AuthenticationRequest.SASL) SaslAuthError!void {
+        if (!request.scram_sha_256) {
+            return SaslAuthError.UnexpectedSha;
+        }
+        var sasl = try SASL.init(self.allocator, self.io);
+        defer sasl.deinit();
+
+        // send the client initial response
+        try protocol.SASLInitialResponse.write(self.allocator, &self.reader.stream, sasl.client_first_message, "SCRAM-SHA-256");
+
+        // read the server continue response
+        const init_msg = try self.reader.next();
+        switch (init_msg.type) {
+            'R' => {},
+            'E' => {
+                // self.err_data = init_msg.data;
+                return SaslAuthError.UnableToAuthenticate;
+            },
+            else => return SaslAuthError.InvalidSASLFlow,
+        }
+        const continue_data = try protocol.AuthenticationSASLContinue.parse(init_msg.data);
+        try sasl.serverResponse(continue_data);
+
+        // send the client final response
+        const client_final_message = try sasl.clientFinalMessage(self.config.password orelse "");
+        defer self.allocator.free(client_final_message);
+        try protocol.SASLResponse.write(self.allocator, &self.reader.stream, client_final_message);
+
+        // read the server final response
+        const msg = try self.reader.next();
+        switch (msg.type) {
+            'R' => {},
+            'E' => {
+                // self.err_data = msg.data;
+                return SaslAuthError.UnableToAuthenticate;
+            },
+            else => return SaslAuthError.InvalidSASLFlow,
+        }
+        const final_data = try protocol.AuthenticationSASLFinal.parse(msg.data);
+        try sasl.verifyServerFinal(final_data);
+    }
+
+    const Md5PasswordAuthError = PasswordAuthError || Allocator.Error;
+
+    fn md5PasswordAuth(self: *@This(), salt: []const u8) Md5PasswordAuthError!void {
+        var hash: [16]u8 = undefined;
+
+        var hasher = std.crypto.hash.Md5.init(.{});
+        hasher.update(self.config.password orelse "");
+        hasher.update(self.config.username);
+        hasher.final(&hash);
+
+        const hex_hash = std.fmt.bytesToHex(&hash, .lower);
+        var hex_hasher = std.crypto.hash.Md5.init(.{});
+        hex_hasher.update(&hex_hash);
+        hex_hasher.update(salt);
+        hex_hasher.final(&hash);
+
+        const password = try self.allocator.print("md5{s}", .{&std.fmt.bytesToHex(&hash, .lower)});
+
+        try passwordAuth(self.allocator, &self.reader.stream, .{
+            .password = password,
+        });
+    }
+
+    const PasswordAuthError = protocol.PasswordMessageError;
+
+    fn passwordAuth(self: *@This()) PasswordAuthError!void {
+        try protocol.PasswordMessage.write(self.allocator, &self.reader.stream, self.config.password orelse "");
     }
 
     pub fn read(self: *@This()) !Message {
@@ -180,8 +311,12 @@ pub const Conn = struct {
         try self.write(&buf);
     }
 
+    pub const SetErrError = error{
+    PG,
+    OutOfMemory
+    };
 
-    fn setErr(self: *@This(), data: []const u8) error{ PG, OutOfMemory } {
+    fn setErr(self: *@This(), data: []const u8) SetErrError {
         const allocator = self.allocator;
 
         // That means clearing out any previous duped error data we had
@@ -244,16 +379,14 @@ test "Conn: auth trust (no pass)" {
     const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
     defer allocator.free(socket);
 
-    const opts: PgConfig = .{
+    var conn = try Conn.init(io, allocator, .{
         .host = socket,
         .port = null,
         .database = "db",
         .username = "db_np",
         .application_name = "Ergo test",
         .startup_parameters = null,
-    };
-
-    var conn = try Conn.init(io, allocator, opts);
+    });
     defer conn.deinit();
     try conn.auth();
 }
@@ -277,16 +410,15 @@ test "Conn: auth unknown user" {
     const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
     defer allocator.free(socket);
 
-    const opts: PgConfig = .{
+
+    var conn = try Conn.init(io, allocator, .{
         .host = socket,
         .port = null,
         .database = "db",
         .username = "does_not_exist",
         .application_name = "Ergo test",
         .startup_parameters = null,
-    };
-
-    var conn = try Conn.init(io, allocator, opts);
+    });
     defer conn.deinit();
 
     try testing.expectError(error.PG, conn.auth());
@@ -313,23 +445,21 @@ test "Conn: auth cleartext password" {
     defer allocator.free(socket);
 
     {
-        const opts: PgConfig = .{
+        var conn = try Conn.init(io, allocator, .{
             .host = socket,
             .port = null,
             .database = "db",
             .username = "db_ro",
             .application_name = "Ergo test",
             .startup_parameters = null,
-        };
-
-        var conn = try Conn.init(io, allocator, opts);
+        });
         defer conn.deinit();
         try testing.expectError(error.PG, conn.auth());
         try testing.expectEqualStrings("empty password returned by client", conn.err.?.message);
     }
 
     {
-        const opts: PgConfig = .{
+        var conn = try Conn.init(io, allocator, .{
             .host = socket,
             .port = null,
             .database = "db",
@@ -337,16 +467,14 @@ test "Conn: auth cleartext password" {
             .password = "wrong",
             .application_name = "Ergo test",
             .startup_parameters = null,
-        };
-
-        var conn = try Conn.init(io, allocator, opts);
+        });
         defer conn.deinit();
         try testing.expectError(error.PG, conn.auth());
         try testing.expectEqualStrings("password authentication failed for user \"db_ro\"", conn.err.?.message);
     }
 
     {
-        const opts: PgConfig = .{
+        var conn = try Conn.init(io, allocator, .{
             .host = socket,
             .port = null,
             .database = "db",
@@ -354,9 +482,7 @@ test "Conn: auth cleartext password" {
             .password = "12345678",
             .application_name = "Ergo test",
             .startup_parameters = null,
-        };
-
-        var conn = try Conn.init(io, allocator, opts);
+        });
         defer conn.deinit();
         try conn.auth();
     }
@@ -382,23 +508,21 @@ test "Conn: auth scram-sha-256 password" {
     defer allocator.free(socket);
 
     {
-        const opts: PgConfig = .{
+        var conn = try Conn.init(io, allocator, .{
             .host = socket,
             .port = null,
             .database = "db",
             .username = "db_ro_scram_sha256",
             .application_name = "Ergo test",
             .startup_parameters = null,
-        };
-
-        var conn = try Conn.init(io, allocator, opts);
+        });
         defer conn.deinit();
         try testing.expectError(error.PG, conn.auth());
         try testing.expectEqualStrings("password authentication failed for user \"db_ro_scram_sha256\"", conn.err.?.message);
     }
 
     {
-        const opts: PgConfig = .{
+        var conn = try Conn.init(io, allocator, .{
             .host = socket,
             .port = null,
             .database = "db",
@@ -406,16 +530,14 @@ test "Conn: auth scram-sha-256 password" {
             .password = "wrong",
             .application_name = "Ergo test",
             .startup_parameters = null,
-        };
-
-        var conn = try Conn.init(io, allocator, opts);
+        });
         defer conn.deinit();
         try testing.expectError(error.PG, conn.auth());
         try testing.expectEqualStrings("password authentication failed for user \"db_ro_scram_sha256\"", conn.err.?.message);
     }
 
     {
-        const opts: PgConfig = .{
+        var conn = try Conn.init(io, allocator, .{
             .host = socket,
             .port = null,
             .database = "db",
@@ -423,9 +545,7 @@ test "Conn: auth scram-sha-256 password" {
             .password = "12345678",
             .application_name = "Ergo test",
             .startup_parameters = null,
-        };
-
-        var conn = try Conn.init(io, allocator, opts);
+        });
         defer conn.deinit();
         try conn.auth();
     }
@@ -436,7 +556,7 @@ test "Conn: TLS required" {
     const io = testing.io;
 
     {
-        const opts: PgConfig = .{
+        var c = try Conn.init(io, allocator, .{
             .host = "localhost",
             .port = 5432,
             .database = "db",
@@ -444,16 +564,14 @@ test "Conn: TLS required" {
             .application_name = "Ergo test",
             .startup_parameters = null,
             .tls = .off,
-        };
-
-        var c = try Conn.init(io, allocator, opts);
+        });
         defer c.deinit();
         try testing.expectError(error.PG, c.auth());
         try testing.expectEqual(true, std.mem.find(u8, c.err.?.message, "no encryption") != null);
     }
 
     {
-        const opts: PgConfig = .{
+        var c = try t.connect(allocator, io, .{
             .host = "localhost",
             .port = 5432,
             .database = "db",
@@ -462,9 +580,7 @@ test "Conn: TLS required" {
             .application_name = "Ergo test",
             .startup_parameters = null,
             .tls = .require,
-        };
-
-        var c = try t.connect(allocator, io, opts);
+        });
         defer c.deinit();
     }
 }
@@ -474,20 +590,18 @@ test "Conn: TLS verify-full" {
     const io = testing.io;
 
     {
-        const opts: PgConfig = .{
+        try testing.expectError(error.SSLCertificationVerificationError, Conn.init(io, allocator, .{
             .host = "localhost",
             .port = 5432,
             .database = "db",
             .application_name = "Ergo test",
             .startup_parameters = null,
-            .tls = PgConfig.TLS{ .verify_full = null },
-        };
-
-        try testing.expectError(error.SSLCertificationVerificationError, Conn.init(io, allocator, opts));
+            .tls = ssl.TLS{ .verify_full = null },
+        }));
     }
 
     {
-        const opts: PgConfig = .{
+        var c = try t.connect(allocator, io, .{
             .host = "localhost",
             .port = 5432,
             .database = "db",
@@ -495,10 +609,8 @@ test "Conn: TLS verify-full" {
             .password = "12345678",
             .application_name = "Ergo test",
             .startup_parameters = null,
-            .tls = PgConfig.TLS{ .verify_full = "infra/postgres/certs/ca.crt" },
-        };
-
-        var c = try t.connect(allocator, io, opts);
+            .tls = ssl.TLS{ .verify_full = "infra/postgres/certs/ca.crt" },
+        });
         defer c.deinit();
     }
 }

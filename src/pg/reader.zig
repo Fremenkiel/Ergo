@@ -12,7 +12,7 @@ const phantom = @import("phantom");
 
 const _conn = @import("conn.zig");
 const packet = @import("packet.zig");
-const stream = @import("stream.zig");
+const Stream = @import("stream.zig").Stream;
 const t = @import("t.zig");
 const types = @import("types.zig");
 
@@ -21,7 +21,7 @@ const Error = @import("error.zig").Error;
 const PgError = @import("root.zig").PgError;
 
 // to everyone else, this is our reader
-pub const Reader = ReaderT(stream.Stream);
+pub const Reader = ReaderT(Stream);
 
 const default_timeout_ms: i32 = 1_000;
 
@@ -166,11 +166,15 @@ fn ReaderT(comptime T: type) type {
             try self.endFlow();
         }
 
-        pub fn next(self: *@This()) !Message {
+        pub const NextError = ReadError;
+
+        pub fn next(self: *@This()) NextError!Message {
             return self.buffered(self.pos, false) orelse self.read(false);
         }
 
-        fn read(self: *@This(), error_peek: bool) !Message {
+        pub const ReadError = Stream.ReadWithTimeoutError;
+
+        fn read(self: *@This(), error_peek: bool) ReadError!Message {
             // Every PG message has 1 type byte followed by a 4 byte length prefix.
             // Since the length prefix includes itself (but not the type byte) the
             // minimum possible length is 4. We use 0 to denote "unknown".
@@ -746,9 +750,9 @@ test "Reader: read with timeout" {
     const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
     defer allocator.free(socket);
 
-    const R = ReaderT(*stream.Stream);
+    const R = ReaderT(*Stream);
 
-    var conn_stream = try stream.Stream.init(allocator, io, .{ .port = null, .host = socket, .database = "db", .application_name = "Ergo test", .startup_parameters = null });
+    var conn_stream = try Stream.init(allocator, io, .{ .port = null, .host = socket, .database = "db", .application_name = "Ergo test", .startup_parameters = null });
     defer allocator.free(conn_stream.buffer);
 
     const socket_handle = conn_stream.stream.socket.handle;

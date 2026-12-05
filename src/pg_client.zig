@@ -6,6 +6,9 @@ const testing = std.testing;
 
 const assert = std.debug.assert;
 
+const ssl = @import("ssl");
+const TLS = ssl.TLS;
+
 const pg = @import("pg");
 const t = @import("t.zig");
 const types = @import("types");
@@ -18,10 +21,21 @@ TransactionStateUnknown,
 };
 
 pub const PgClient = struct {
+    pub const Config = struct {
+        host: []const u8,
+        port: ?u16,
+        sslmode: TLS = .off,
+        username: []const u8,
+        password: ?[]const u8,
+        database: []const u8,
+        timeout_ms: i32 = 500,
+        application_name: []const u8,
+    };
+
     allocator: mem.Allocator,
     io: Io,
 
-    opts: pg.PgConfig,
+    config: Config,
 
     last_lsn: u64 = 0,
     last_timestamp: i64 = 0,
@@ -32,36 +46,42 @@ pub const PgClient = struct {
 
     conn: *pg.Conn,
 
-    pub fn init(allocator: mem.Allocator, io: Io, opts: pg.PgConfig) !PgClient{
-        var conn = try connect(allocator, io, opts);
-        errdefer conn.deinit();
-
-        return .{
+    pub fn init(allocator: mem.Allocator, io: Io, conf: Config) !*PgClient{
+        var self = try allocator.create(@This());
+        self.* = .{
             .allocator = allocator,
             .io = io,
-            .opts = opts,
+            .config = conf,
             .server_status = .ReadyForQuery,
             .parser = .init(allocator),
-            .conn = conn,
+            .conn = undefined,
         };
+        errdefer allocator.destroy(self);
+
+        try self.connect(allocator, io);
+        errdefer self.deinit();
+
+        return *self;
     }
 
     pub fn deinit(self: *@This()) void {
         self.conn.deinit();
         self.allocator.destroy(self.conn);
         self.parser.deinit();
+
+        self.allocator.destroy(self);
     }
 
     pub fn cancel(self: *@This()) void {
         self.conn.cancel();
     }
 
-    pub fn startFlow(self: *@This(), timeout_ms: i32) !void {
-        try self.conn.reader.startWALFlow(self.opts.wal, timeout_ms);
+    pub fn startFlow(self: *@This(), wal: []const u8, timeout_ms: i32) !void {
+        try self.conn.reader.startWALFlow(wal, timeout_ms);
     }
 
     pub fn endFlow(self: *@This()) !void {
-        try self.conn.reader.endWALFlow(self.opts.wal);
+        try self.conn.reader.endWALFlow(self.wal);
     }
 
     pub fn readWAL(self: *@This()) !?types.Transaction {
@@ -215,24 +235,33 @@ pub const PgClient = struct {
         try pg.protocol.CopyDone.write(&self.conn.stream);
     }
 
-    pub fn connect(allocator: mem.Allocator, io:  Io, opts: pg.PgConfig) !*pg.Conn {
-        var conn = try allocator.create(pg.Conn);
-        conn.* = pg.Conn.init(io, allocator, opts) catch |err| {
+    pub fn connect(self: *@This()) !void {
+        var conn = try self.allocator.create(pg.Conn);
+        conn.* = pg.Conn.init(self.io, self.allocator, .{
+            .host = self.config.host,
+            .port = self.config.port,
+            .database = self.config.database,
+            .username = self.config.username,
+            .password = self.config.password,
+            .tls = self.config.sslmode,
+            .application_name = self.config.application_name,
+            .timeout_ms = self.config.timeout_ms,
+        }) catch |err| {
             std.debug.print("Failed to connect: {}\n", .{err});
             return err;
         };
-        errdefer allocator.destroy(conn);
+        errdefer self.allocator.destroy(conn);
 
         try conn.auth();
 
-        return conn;
+        self.conn = conn;
     }
 
     pub fn reconnect(self: *@This()) !void {
         self.conn.deinit();
         self.allocator.destroy(self.conn);
 
-        self.conn = try connect(self.allocator, self.io, self.opts);
+        try self.connect();
     }
 };
 

@@ -160,6 +160,8 @@ pub fn build(b: *std.Build) void {
     exe_tests.root_module.addImport("pg", pg_module);
 
     const run_exe_tests = b.addRunArtifact(exe_tests);
+    // Integration tests launch zig-out/bin/ergo; install the current build first.
+    run_exe_tests.step.dependOn(b.getInstallStep());
     // run_exe_tests.stdio = .inherit;
     const test_step = b.step("test", "Run tests");
 
