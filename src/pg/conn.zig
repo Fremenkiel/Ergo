@@ -14,7 +14,6 @@ const protocol = @import("protocol.zig");
 const root = @import("root.zig");
 const types = @import("types.zig");
 
-const Auth = @import("auth.zig").Auth;
 const Error = @import("error.zig").Error;
 const Message = @import("reader.zig").Message;
 const Reader = @import("reader.zig").Reader;
@@ -41,7 +40,7 @@ pub const Conn = struct {
         host: []const u8,
         port: ?u16,
         read_buffer: ?u16 = null,
-        tls: ssl.TLS = .off,
+        tls: ssl.TLS,
         timeout_ms: i32,
 
         username: []const u8,
@@ -72,9 +71,10 @@ pub const Conn = struct {
 
     config: Config,
 
-    // todo: redo this (Kevin)
-    // I don't like the config
-    pub fn init(io: Io, allocator: mem.Allocator, config: Config) !@This() {
+    pub const InitError = error{
+    } || Stream.InitError || Reader.InitError;
+
+    pub fn init(io: Io, allocator: mem.Allocator, config: Config) InitError!@This() {
         var stream = try Stream.init(allocator, io, .{
             .host = config.host,
             .port = config.port,
@@ -114,10 +114,10 @@ pub const Conn = struct {
     pub const AuthError = error{
     UnableToAuthenticate,
     UnexpectedDBMessage,
-    } || SaslAuthError || Md5PasswordAuthError || PasswordAuthError || Reader.NextError || protocol.AuthenticationRequestError;
+    } || SaslAuthError || Md5PasswordAuthError || PasswordAuthError || Reader.NextError || protocol.AuthenticationRequest.ParseError || protocol.StartupMessage.WriteError;
 
     pub fn auth(self: *@This()) AuthError!void {
-        try self.reader.startFlow(self.config.timeout_ms);
+        self.reader.startFlow(self.config.timeout_ms);
 
         // ignore errors on endFlow, because it's troublesome to handle, and only
         // something really bad (like OOM) can happen, and that'll surface again
@@ -147,7 +147,7 @@ pub const Conn = struct {
             .ok => return,
             .sasl => |sasl| try self.saslAuth(sasl),
             .md5 => |salt| try self.md5PasswordAuth(salt),
-            .password => try self.passwordAuth(),
+            .password => try self.passwordAuth(self.config.password),
         }
 
         const final_msg = try self.reader.next();
@@ -185,7 +185,7 @@ pub const Conn = struct {
     UnableToAuthenticate,
     InvalidSASLFlow,
     } || Reader.NextError || SetErrError
-    || protocol.SASLInitialResponseError || protocol.AuthenticationSASLContinueError || protocol.SASLResponseError || protocol.AuthenticationSASLFinalError
+    || protocol.SASLInitialResponse.WriteError || protocol.AuthenticationSASLContinue.ParseError || protocol.SASLResponse.WriteError || protocol.AuthenticationSASLFinal.ParseError
     || SASL.Error || SASL.ServerResponseError || SASL.ClientFinalMessageError || SASL.VerifyServerFinalError;
 
     fn saslAuth(self: *@This(), request: protocol.AuthenticationRequest.SASL) SaslAuthError!void {
@@ -203,8 +203,7 @@ pub const Conn = struct {
         switch (init_msg.type) {
             'R' => {},
             'E' => {
-                // self.err_data = init_msg.data;
-                return SaslAuthError.UnableToAuthenticate;
+                return self.setErr(init_msg.data);
             },
             else => return SaslAuthError.InvalidSASLFlow,
         }
@@ -221,8 +220,7 @@ pub const Conn = struct {
         switch (msg.type) {
             'R' => {},
             'E' => {
-                // self.err_data = msg.data;
-                return SaslAuthError.UnableToAuthenticate;
+                return self.setErr(msg.data);
             },
             else => return SaslAuthError.InvalidSASLFlow,
         }
@@ -248,15 +246,13 @@ pub const Conn = struct {
 
         const password = try self.allocator.print("md5{s}", .{&std.fmt.bytesToHex(&hash, .lower)});
 
-        try passwordAuth(self.allocator, &self.reader.stream, .{
-            .password = password,
-        });
+        try self.passwordAuth(password);
     }
 
-    const PasswordAuthError = protocol.PasswordMessageError;
+    const PasswordAuthError = protocol.PasswordMessage.WriteError;
 
-    fn passwordAuth(self: *@This()) PasswordAuthError!void {
-        try protocol.PasswordMessage.write(self.allocator, &self.reader.stream, self.config.password orelse "");
+    fn passwordAuth(self: *@This(), password: ?[]const u8) PasswordAuthError!void {
+        try protocol.PasswordMessage.write(self.allocator, &self.reader.stream, password orelse "");
     }
 
     pub fn read(self: *@This()) !Message {
@@ -286,14 +282,9 @@ pub const Conn = struct {
         }
     }
 
-    pub fn write(self: *@This(), data: []const u8) !void {
-        self.stream.writeAll(data) catch |err| {
-            self.state = .fail;
-            return err;
-        };
-    }
+    pub const SendStandbyStatusUpdateError = WriteError;
 
-    pub fn sendStandbyStatusUpdate(self: *@This(), last_lsn: u64, server_timestamp: i64) !void {
+    pub fn sendStandbyStatusUpdate(self: *@This(), last_lsn: u64, server_timestamp: i64) SendStandbyStatusUpdateError!void {
         var buf: [34]u8 = undefined;
         buf[0] = 'r';
         std.mem.writeInt(u64, buf[1..9], last_lsn, .big); // received
@@ -311,10 +302,16 @@ pub const Conn = struct {
         try self.write(&buf);
     }
 
-    pub const SetErrError = error{
-    PG,
-    OutOfMemory
-    };
+    pub const WriteError = Stream.WriteAllError;
+
+    pub fn write(self: *@This(), data: []const u8) WriteError!void {
+        self.stream.writeAll(data) catch |err| {
+            self.state = .fail;
+            return err;
+        };
+    }
+
+    pub const SetErrError = error{ PG, OutOfMemory };
 
     fn setErr(self: *@This(), data: []const u8) SetErrError {
         const allocator = self.allocator;
@@ -327,12 +324,14 @@ pub const Conn = struct {
         const owned = try allocator.dupe(u8, data);
         self.err_data = owned;
         self.err = Error.init(owned);
-        return error.PG;
+        return SetErrError.PG;
     }
 
-    pub fn unexpectedDBMessage(self: *@This()) error{UnexpectedDBMessage} {
+    pub const UnexpectedDBMessageError = error{ UnexpectedDBMessage };
+
+    pub fn unexpectedDBMessage(self: *@This()) UnexpectedDBMessageError {
         self.state = .fail;
-        return error.UnexpectedDBMessage;
+        return UnexpectedDBMessageError.UnexpectedDBMessage;
     }
 
     fn canQuery(self: *const @This()) bool {
@@ -350,11 +349,12 @@ pub const Conn = struct {
         }
     }
 
+    pub const RecoverFromErrorError = error{ Canceled };
     // Drain the trailing ReadyForQuery after a server error so the connection
     // stays usable. Best-effort, but never swallow a cancellation.
-    pub fn recoverFromError(self: *@This()) error{Canceled}!void {
+    pub fn recoverFromError(self: *@This()) RecoverFromErrorError!void {
         self.readyForQuery() catch |err| {
-            if (err == error.Canceled) return error.Canceled;
+            if (err == RecoverFromErrorError.Canceled) return RecoverFromErrorError.Canceled;
         };
     }
 };
@@ -384,8 +384,11 @@ test "Conn: auth trust (no pass)" {
         .port = null,
         .database = "db",
         .username = "db_np",
+        .password = null,
         .application_name = "Ergo test",
         .startup_parameters = null,
+        .timeout_ms = 500,
+        .tls = .off
     });
     defer conn.deinit();
     try conn.auth();
@@ -416,12 +419,15 @@ test "Conn: auth unknown user" {
         .port = null,
         .database = "db",
         .username = "does_not_exist",
+        .password = "12345678",
         .application_name = "Ergo test",
         .startup_parameters = null,
+        .timeout_ms = 500,
+        .tls = .off
     });
     defer conn.deinit();
 
-    try testing.expectError(error.PG, conn.auth());
+    try testing.expectError(Conn.AuthError.PG, conn.auth());
     try testing.expectEqual(true, std.mem.find(u8, conn.err.?.message, "user \"does_not_exist\"") != null);
 }
 
@@ -450,11 +456,14 @@ test "Conn: auth cleartext password" {
             .port = null,
             .database = "db",
             .username = "db_ro",
+            .password = null,
             .application_name = "Ergo test",
             .startup_parameters = null,
+            .timeout_ms = 500,
+            .tls = .off,
         });
         defer conn.deinit();
-        try testing.expectError(error.PG, conn.auth());
+        try testing.expectError(Conn.AuthError.PG, conn.auth());
         try testing.expectEqualStrings("empty password returned by client", conn.err.?.message);
     }
 
@@ -467,9 +476,11 @@ test "Conn: auth cleartext password" {
             .password = "wrong",
             .application_name = "Ergo test",
             .startup_parameters = null,
+            .timeout_ms = 500,
+            .tls = .off,
         });
         defer conn.deinit();
-        try testing.expectError(error.PG, conn.auth());
+        try testing.expectError(Conn.AuthError.PG, conn.auth());
         try testing.expectEqualStrings("password authentication failed for user \"db_ro\"", conn.err.?.message);
     }
 
@@ -482,6 +493,8 @@ test "Conn: auth cleartext password" {
             .password = "12345678",
             .application_name = "Ergo test",
             .startup_parameters = null,
+            .timeout_ms = 500,
+            .tls = .off,
         });
         defer conn.deinit();
         try conn.auth();
@@ -513,11 +526,14 @@ test "Conn: auth scram-sha-256 password" {
             .port = null,
             .database = "db",
             .username = "db_ro_scram_sha256",
+            .password = null,
             .application_name = "Ergo test",
             .startup_parameters = null,
+            .timeout_ms = 500,
+            .tls = .off,
         });
         defer conn.deinit();
-        try testing.expectError(error.PG, conn.auth());
+        try testing.expectError(Conn.AuthError.PG, conn.auth());
         try testing.expectEqualStrings("password authentication failed for user \"db_ro_scram_sha256\"", conn.err.?.message);
     }
 
@@ -530,9 +546,11 @@ test "Conn: auth scram-sha-256 password" {
             .password = "wrong",
             .application_name = "Ergo test",
             .startup_parameters = null,
+            .timeout_ms = 500,
+            .tls = .off,
         });
         defer conn.deinit();
-        try testing.expectError(error.PG, conn.auth());
+        try testing.expectError(Conn.AuthError.PG, conn.auth());
         try testing.expectEqualStrings("password authentication failed for user \"db_ro_scram_sha256\"", conn.err.?.message);
     }
 
@@ -545,6 +563,8 @@ test "Conn: auth scram-sha-256 password" {
             .password = "12345678",
             .application_name = "Ergo test",
             .startup_parameters = null,
+            .timeout_ms = 500,
+            .tls = .off
         });
         defer conn.deinit();
         try conn.auth();
@@ -561,12 +581,14 @@ test "Conn: TLS required" {
             .port = 5432,
             .database = "db",
             .username = "db_ro_ssl",
+            .password = null,
             .application_name = "Ergo test",
             .startup_parameters = null,
+            .timeout_ms = 500,
             .tls = .off,
         });
         defer c.deinit();
-        try testing.expectError(error.PG, c.auth());
+        try testing.expectError(Conn.AuthError.PG, c.auth());
         try testing.expectEqual(true, std.mem.find(u8, c.err.?.message, "no encryption") != null);
     }
 
@@ -579,6 +601,7 @@ test "Conn: TLS required" {
             .password = "12345678",
             .application_name = "Ergo test",
             .startup_parameters = null,
+            .timeout_ms = 500,
             .tls = .require,
         });
         defer c.deinit();
@@ -590,12 +613,15 @@ test "Conn: TLS verify-full" {
     const io = testing.io;
 
     {
-        try testing.expectError(error.SSLCertificationVerificationError, Conn.init(io, allocator, .{
+        try testing.expectError(Conn.InitError.SSLCertificationVerificationError, Conn.init(io, allocator, .{
             .host = "localhost",
             .port = 5432,
             .database = "db",
+            .username = "postgres",
+            .password = null,
             .application_name = "Ergo test",
             .startup_parameters = null,
+            .timeout_ms = 500,
             .tls = ssl.TLS{ .verify_full = null },
         }));
     }
@@ -609,6 +635,7 @@ test "Conn: TLS verify-full" {
             .password = "12345678",
             .application_name = "Ergo test",
             .startup_parameters = null,
+            .timeout_ms = 500,
             .tls = ssl.TLS{ .verify_full = "infra/postgres/certs/ca.crt" },
         });
         defer c.deinit();

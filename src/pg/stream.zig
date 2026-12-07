@@ -4,7 +4,10 @@ const std = @import("std");
 const posix = std.posix;
 const Io = std.Io;
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const net = std.Io.net;
+const HostName = Io.net.HostName;
+const UnixAddress = net.UnixAddress;
 
 const assert = std.debug.assert;
 
@@ -41,11 +44,17 @@ pub const Stream = struct {
 
     ssl: ?SSL,
 
-    pub fn init(allocator: mem.Allocator, io: Io, config: Config) !Stream {
+    pub const InitError = error{
+    SSLNotSupportedByServer
+    } || AttemptConnectionError || KeepaliveError || Allocator.Error || WriteStreamError || ReadStreamError || SSL.InitError;
+
+    pub fn init(allocator: Allocator, io: Io, config: Config) InitError!Stream {
         const io_stream = try attemptConnection(io, config.host, config.port);
         errdefer io_stream.close(io);
 
-        if (isUnix(config.host) == false and config.keepalive == true) {
+        const is_unix = isUnix(config.host);
+
+        if (is_unix == false and config.keepalive == true) {
             try setKeepalive(io_stream.socket.handle, .{
                 .keepalive_idle = config.keepalive_idle,
                 .keepalive_interval = config.keepalive_interval,
@@ -67,13 +76,14 @@ pub const Stream = struct {
             .io = io,
         };
 
-        if (config.tls != .off)  {
+        // PostgreSQL do not support TLS over unix
+        if (is_unix == false and config.tls != .off)  {
             // PostgreSQL TLS starts off as a plain connection which we upgrade
             try stream.writeStream(&.{ 0, 0, 0, 8, 4, 210, 22, 47 });
             var buf = [1]u8{0};
             _ = try stream.readStream(&buf);
             if (buf[0] != 'S') {
-                return error.SSLNotSupportedByServer;
+                return InitError.SSLNotSupportedByServer;
             }
 
             stream.ssl = try SSL.init(
@@ -87,7 +97,7 @@ pub const Stream = struct {
         return stream;
     }
 
-    pub fn deinit(self: *@This(), allocator: mem.Allocator) void {
+    pub fn deinit(self: *@This(), allocator: Allocator) void {
         if (self.ssl) |*s| {
             s.deinit();
         }
@@ -99,19 +109,19 @@ pub const Stream = struct {
         return socketShutdown(self.stream.socket.handle, how);
     }
 
-    fn writeStream(self: *@This(), data: []const u8) !void {
+    pub const WriteStreamError = Io.Writer.Error;
+
+    fn writeStream(self: *@This(), data: []const u8) WriteStreamError!void {
         var writer = self.stream.writer(self.io, self.buffer);
         var w = &writer.interface;
 
-        w.writeAll(data) catch |err| switch (err) {
-            error.WriteFailed => return writer.err orelse err,
-        };
-        w.flush() catch |err| switch (err) {
-            error.WriteFailed => return writer.err orelse err,
-        };
+        try w.writeAll(data);
+        try w.flush();
     }
 
-    pub fn writeAll(self: *@This(), data: []const u8) !void {
+    pub const WriteAllError = SSL.WriteError || WriteStreamError;
+
+    pub fn writeAll(self: *@This(), data: []const u8) WriteAllError!void {
         if (self.ssl) |*s| {
             return s.write(data);
         }
@@ -130,7 +140,7 @@ pub const Stream = struct {
         };
     }
 
-    pub const ReadError = ssl.ReadError || ReadStreamError;
+    pub const ReadError = SSL.ReadError || ReadStreamError;
 
     pub fn read(self: *Stream, buf: []u8) ReadError!usize {
         if (self.ssl) |*s| {
@@ -244,19 +254,22 @@ pub fn sendTerminate(stream: *Stream, io: Io) void {
     stream.writeAll(&.{ 'X', 0, 0, 0, 4 }) catch {};
 }
 
+pub const AttemptConnectionError = error{
+UnixPathNotSupported,
+} || UnixAddress.InitError || UnixAddress.ConnectError || HostName.ValidateError || HostName.ConnectError;
 
-pub fn attemptConnection(io: Io, host: []const u8, port: ?u16) !Io.net.Stream {
+pub fn attemptConnection(io: Io, host: []const u8, port: ?u16) AttemptConnectionError!Io.net.Stream {
     if (isUnix(host)) {
-        if (comptime Io.net.has_unix_sockets == false or std.posix.AF == void) {
-            return error.UnixPathNotSupported;
+        if (comptime net.has_unix_sockets == false or std.posix.AF == void) {
+            return AttemptConnectionError.UnixPathNotSupported;
         }
-        const addr: Io.net.UnixAddress = try .init(host);
+        const addr: UnixAddress = try .init(host);
         return addr.connect(io);
     }
 
     assert(port != null);
 
-    const hostname: Io.net.HostName = try .init(host);
+    const hostname: HostName = try .init(host);
     return hostname.connect(io, port.?, .{ .mode = .stream });
 }
 
@@ -352,9 +365,7 @@ test "cancel stream while read" {
     var stream = try Stream.init(allocator, io, .{ 
         .host = socket,
         .port = null,
-        .database = "db",
-        .application_name = "Ergo test",
-        .startup_parameters = null 
+        .tls = .off
     });
     defer allocator.free(stream.buffer);
 

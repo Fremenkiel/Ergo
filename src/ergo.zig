@@ -8,7 +8,6 @@ const Config = @import("config/root.zig").Config;
 
 const ChClient = @import("ch_client.zig").ChClient;
 const PgClient = @import("pg_client.zig").PgClient;
-const PgConfig = @import("pg").PgConfig;
 
 const ConnectionManager = @import("connection_manager.zig").ConnectionManager;
 const WalStream = @import("wal_stream.zig").WalStream;
@@ -20,6 +19,8 @@ pub const application_name = "Ergo";
 pub const Ergo = struct {
     allocator: Allocator,
     io: Io,
+
+    slot: []const u8,
 
     clickhouse_client: ChClient,
 
@@ -42,6 +43,7 @@ pub const Ergo = struct {
         ergo.* = .{
             .allocator = allocator,
             .io = io,
+            .slot = config.postgres.slot,
             .clickhouse_client = undefined,
             .connection_manager = undefined,
             .streamer = undefined,
@@ -62,9 +64,6 @@ pub const Ergo = struct {
         // implement these
         _ = config.replication.batch_size;
 
-        // todo: redo this (Kevin)
-        // const pg_config: PgConfig = ;
-
         var postgres_client = try PgClient.init(allocator, io, .{
             .host = config.postgres.host,
             .port = config.postgres.port,
@@ -73,7 +72,7 @@ pub const Ergo = struct {
             .password = config.postgres.password,
             .application_name = application_name,
             .timeout_ms = 10_000,
-            .tls = config.postgres.sslmode
+            .sslmode = config.postgres.sslmode
         });
         errdefer postgres_client.deinit();
 
@@ -85,7 +84,7 @@ pub const Ergo = struct {
             .password = config.postgres.password,
             .application_name = application_name,
             .timeout_ms = 10_000,
-            .tls = config.postgres.sslmode
+            .sslmode = config.postgres.sslmode
         });
 
         const barrier_ptr = if (config.test_pause_at) |test_pause_at| switch (test_pause_at) {
@@ -117,13 +116,13 @@ pub const Ergo = struct {
         ergo.sigcall_future = try io.concurrent(waitForSignal, .{ ergo, mask });
         errdefer if (ergo.sigcall_future) |*future| future.cancel(io);
 
-        try ergo.streamer.startStreaming(config.postgres.slot);
+        try ergo.streamer.startStreaming(ergo.slot);
 
         return ergo;
     }
     
     pub fn deinit(self: *@This()) void {
-        self.streamer.endStreaming() catch |err| std.log.err("Error: An error occurred while ending stream: {s}\n", .{ @errorName(err) });
+        self.streamer.endStreaming(self.slot) catch |err| std.log.err("Error: An error occurred while ending stream: {s}\n", .{ @errorName(err) });
 
         if (self.prober_future) |*future| {
             future.cancel(self.io) catch {};

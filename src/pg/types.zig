@@ -6,8 +6,6 @@ const testing = std.testing;
 
 const assert = std.debug.assert;
 
-const PgError = @import("root.zig").PgError;
-
 // These are nested inside the the Types structure so that we can generate an
 // oid => encoding maping. See the oidEncoding function.
 pub const OID = struct {
@@ -51,7 +49,9 @@ pub const JSONB = struct {
     pub const oid = OID.make(3802);
     const encoding = &binary_encoding;
 
-    fn decode(data: []const u8, data_oid: i32) PgError![]const u8 {
+    pub const DecodeError = VerifyDecodeTypeError;
+
+    fn decode(data: []const u8, data_oid: i32) DecodeError![]const u8 {
         verifyDecodeType(&.{JSONB.oid.decimal}, data_oid) catch |err| {
             return err;
         };
@@ -92,9 +92,11 @@ fn resultEncodingFor(oid: i32) *const [2]u8 {
     };
 }
 
+pub const ResultEncodingError = Io.Writer.Error;
+
 // Write the last part of the Bind message: telling postgresql how it should
 // encode each column of the response
-pub fn resultEncoding(oids: []i32, writer: *Io.Writer) !void {
+pub fn resultEncoding(oids: []i32, writer: *Io.Writer) ResultEncodingError!void {
     if (oids.len == 0) {
         return writer.writeAll(&.{ 0, 0 }); // we are specifying 0 return types
     }
@@ -105,11 +107,15 @@ pub fn resultEncoding(oids: []i32, writer: *Io.Writer) !void {
     }
 }
 
-pub fn verifyDecodeType(comptime expected_oids: []const i32, actual: i32) !void {
+pub const VerifyDecodeTypeError = error{
+InvalidType
+};
+
+pub fn verifyDecodeType(comptime expected_oids: []const i32, actual: i32) VerifyDecodeTypeError!void {
     if (isExpectedId(expected_oids, actual)) {
         return;
     }
-    return error.InvalidType;
+    return VerifyDecodeTypeError.InvalidType;
 }
 
 fn isExpectedId(comptime expected_oids: []const i32, actual: i32) bool {

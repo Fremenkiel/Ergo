@@ -7,6 +7,8 @@ const process = std.process;
 const Environ = process.Environ;
 const Args = process.Args;
 
+const ssl = @import("ssl");
+
 const cli = @import("cli.zig");
 const env = @import("env.zig");
 const toml = @import("toml.zig");
@@ -25,7 +27,7 @@ pub const Config = struct {
         database:       []const u8 = "",
         user:           []const u8 = "",
         password:       []const u8 = "",
-        sslmode:        SslMode = .off,
+        sslmode:        ssl.TLS = .off,
         slot:           []const u8 = "",
         publication:    []const u8 = "",
     };
@@ -69,36 +71,6 @@ pub const Config = struct {
 
 pub const TestPauseOptions = enum {
     transaction_received_before_enqueue,
-};
-
-pub const SslModeError = error{
-InvalidValue,
-InvalidVariant,
-};
-
-pub const SslMode = union(enum) {
-    off: void,
-    require: void,
-    verify_full: ?[]const u8,
-
-    pub fn create(variant_name: []const u8, value: ?[]const u8) SslModeError!@This() {
-        const info = @typeInfo(SslMode).@"union";
-        inline for (
-        info.field_names,
-        info.field_types,
-    ) |variant, Payload| {
-            if (mem.eql(u8, variant, variant_name)) {
-                if (Payload == void) {
-                    if (value != null) return SslModeError.InvalidValue;
-
-                    return @unionInit(SslMode, variant, {});
-                } else {
-                    return @unionInit(SslMode, variant, value);
-                }
-            }
-        }
-        return SslModeError.InvalidVariant;
-    }
 };
 
 const LoadError = cli.ParseArgsError || toml.LoadTomlError || env.ApplyEnvError || validator.ValidateError;

@@ -7,7 +7,6 @@ const assert = std.debug.assert;
 
 const conn = @import("conn.zig");
 
-const PgConfig = @import("root.zig").PgConfig;
 const Message = @import("reader.zig").Message;
 const Reader = @import("reader.zig").Reader;
 const State = @import("conn.zig").State;
@@ -109,7 +108,9 @@ pub const Stream = struct {
         return data.len;
     }
 
-    pub fn writeAll(self: *@This(), str: []const u8) !void {
+    pub const WriteAllError = Io.Writer.Error;
+
+    pub fn writeAll(self: *@This(), str: []const u8) WriteAllError!void {
         try self.writer.writeAll(str);
     }
 
@@ -128,7 +129,7 @@ pub const Stream = struct {
 };
 
 
-pub fn connect(allocator: mem.Allocator, io: Io, opts: PgConfig) !conn.Conn {
+pub fn connect(allocator: mem.Allocator, io: Io, opts: conn.Conn.Config) !conn.Conn {
     var c = try conn.Conn.init(io, allocator, opts);
 
     c.auth() catch |err| {

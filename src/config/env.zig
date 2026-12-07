@@ -4,14 +4,15 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const Environ = std.process.Environ;
 
+const ssl = @import("ssl");
+
 const root = @import("root.zig");
 const Config = root.Config;
-const SslMode = root.SslMode;
 
 pub const ApplyEnvError = error{
 InvalidSslMode,
 InvalidSslPath,
-} || GetEnvError || root.SslModeError || Allocator.Error;
+} || GetEnvError || ssl.TLS.Error || Allocator.Error;
 
 pub fn applyEnv(
 allocator: Allocator,
@@ -41,7 +42,7 @@ map: *Environ.Map,
         if (target.postgres.sslmode == .verify_full and target.postgres.sslmode.verify_full != null) allocator.free(target.postgres.sslmode.verify_full.?);
         const path = if (try getEnv([]const u8, map, "ERGO_POSTGRES_SSLMODE_PATH")) |path| try allocator.dupe(u8, path) else null;
 
-        target.postgres.sslmode = try SslMode.create(t, path);
+        target.postgres.sslmode = try ssl.TLS.init(t, path);
     }
     if (try getEnv([]const u8, map, "ERGO_POSTGRES_SLOT")) |s| {
         if (target.postgres.slot.len > 0) allocator.free(target.postgres.slot);

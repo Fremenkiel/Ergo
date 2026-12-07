@@ -14,31 +14,30 @@ pub const TLS = union(enum) {
     off: void,
     require: void,
     verify_full: ?[]const u8,
-};
 
-pub const SSLError = error{
-SSLNewFailed,
-} || Allocator.Error || SetHostNameError || SetFdError || ConnectError || InitializeContextError;
+    pub const Error = error{
+    InvalidValue,
+    InvalidVariant,
+    };
 
-const SetHostNameError = error{
-SSLHostNameFailed,
-};
+    pub fn init(variant_name: []const u8, value: ?[]const u8) Error!@This() {
+        const info = @typeInfo(@This()).@"union";
+        inline for (
+        info.field_names,
+        info.field_types,
+    ) |variant, Payload| {
+            if (mem.eql(u8, variant, variant_name)) {
+                if (Payload == void) {
+                    if (value != null) return Error.InvalidValue;
 
-const SetFdError = error{
-SSLSetFdFailed,
-};
-
-const ConnectError = error{
-SSLCertificationVerificationError,
-SSLConnectFailed,
-};
-
-pub const WriteError = error{
-SSLWriteFailed,
-};
-
-pub const ReadError = error{
-SSLReadFailed,
+                    return @unionInit(@This(), variant, {});
+                } else {
+                    return @unionInit(@This(), variant, value);
+                }
+            }
+        }
+        return Error.InvalidVariant;
+    }
 };
 
 const Status = enum(u8) {
@@ -53,14 +52,19 @@ pub const SSL = struct {
 
     status: Status,
 
-    pub fn init(allocator: Allocator, host: []const u8, tls: TLS, handle: posix.fd_t) SSLError!@This() {
+    pub const InitError = error{
+    SSLNewFailed,
+    SSLHostNameFailed,
+    } || Allocator.Error || SetFdError || ConnectError || InitializeContextError;
+
+    pub fn init(allocator: Allocator, host: []const u8, tls: TLS, handle: posix.fd_t) InitError!@This() {
         assert(tls != .off);
 
         const ctx = try initializeContext(tls);
 
         const ssl_connection = openssl.SSL_new(ctx) orelse {
             openssl.SSL_CTX_free(ctx);
-            return SSLError.SSLNewFailed;
+            return InitError.SSLNewFailed;
         };
 
         var ssl_context = SSL{
@@ -75,7 +79,7 @@ pub const SSL = struct {
             defer allocator.free(owned_host);
 
             if (openssl.SSL_set_tlsext_host_name(ssl_context.ssl, owned_host.ptr) != 1) {
-                return SetHostNameError.SSLHostNameFailed;
+                return InitError.SSLHostNameFailed;
             }
         }
 
@@ -105,11 +109,20 @@ pub const SSL = struct {
         }
     }
 
+    const SetFdError = error{
+    SSLSetFdFailed,
+    };
+
     fn setFd(self: *@This(), handle: posix.fd_t) SetFdError!void {
         if (openssl.SSL_set_fd(self.ssl, handle) != 1) {
             return SetFdError.SSLSetFdFailed;
         }
     }
+
+    const ConnectError = error{
+    SSLCertificationVerificationError,
+    SSLConnectFailed,
+    };
 
     fn connect(self: *@This()) ConnectError!void {
         const ret = openssl.SSL_connect(self.ssl);
@@ -126,6 +139,10 @@ pub const SSL = struct {
         }
     }
 
+    pub const WriteError = error{
+    SSLWriteFailed,
+    };
+
     pub fn write(self: *@This(), data: []const u8) WriteError!void {
         const result = openssl.SSL_write(self.ssl, data.ptr, @intCast(data.len));
         if (result <= 0) {
@@ -134,6 +151,10 @@ pub const SSL = struct {
             return WriteError.SSLWriteFailed;
         }
     }
+
+    pub const ReadError = error{
+    SSLReadFailed,
+    };
 
     pub fn read(self: *@This(), buf: []u8) ReadError!usize {
         var read_len: usize = undefined;

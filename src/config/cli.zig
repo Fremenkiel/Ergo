@@ -9,10 +9,11 @@ const Args = process.Args;
 
 const assert = std.debug.assert;
 
+const ssl = @import("ssl");
+
 const root = @import("root.zig");
 const Config = root.Config;
 const TestPauseOptions = root.TestPauseOptions;
-const SslMode = root.SslMode;
 
 const ApplyArgsError = MergeError;
 
@@ -100,7 +101,7 @@ const CliArgs = struct {
         database:           ?[]const u8 = null,
         user:               ?[]const u8 = null,
         password:           ?[]const u8 = null,
-        sslmode:            ?SslMode = null,
+        sslmode:            ?ssl.TLS = null,
         slot:               ?[]const u8 = null,
         publication:        ?[]const u8 = null,
     };
@@ -148,7 +149,7 @@ pub const ParseArgsError = error{
 UnexpectedArgument,
 UnknownOption,
 InvalidOption,
-} || NextValueError || fmt.ParseIntError || root.SslModeError || Allocator.Error;
+} || NextValueError || fmt.ParseIntError || ssl.TLS.Error || Allocator.Error;
 
 pub fn parseArgs(allocator: Allocator, argv: Args) ParseArgsError!CliArgs {
     var args: CliArgs = .{};
@@ -195,7 +196,7 @@ pub fn parseArgs(allocator: Allocator, argv: Args) ParseArgsError!CliArgs {
 
                     assert(vit.next() == null);
 
-                    args.postgres.sslmode = try SslMode.create(variant.?, path);
+                    args.postgres.sslmode = try ssl.TLS.init(variant.?, path);
                 },
                 .@"postgres-slot" => args.postgres.slot = try allocator.dupe(u8, try nextValue(&it)),
                 .@"postgres-publication" => args.postgres.publication = try allocator.dupe(u8, try nextValue(&it)),

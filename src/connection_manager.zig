@@ -70,7 +70,17 @@ pub const ConnectionManager = struct {
             }
 
             {
-                var conn = pg.Conn.init(self.io, self.allocator, self.pg_config) catch {
+                var conn = pg.Conn.init(self.io, self.allocator, .{
+                    .host = self.pg_config.host,
+                    .port = self.pg_config.port,
+                    .tls = self.pg_config.sslmode,
+                    .timeout_ms = self.pg_config.timeout_ms,
+                    .username = self.pg_config.username,
+                    .password = self.pg_config.password,
+                    .database = self.pg_config.database,
+                    .application_name = self.pg_config.application_name,
+                    .startup_parameters = null
+                }) catch {
                     backoff_ms = try self.sleep(backoff_ms, max_backoff_ms);
                     continue;
                 };

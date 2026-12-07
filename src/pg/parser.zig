@@ -2,16 +2,15 @@ const std = @import("std");
 
 const Io = std.Io;
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const assert = std.debug.assert;
 
-const PgError = @import("root.zig").PgError;
 const Timestamp = @import("types.zig").Timestamp;
-const types = @import("types");
 
 pub const ParseResponse = struct {
-    data: ?types.Row,
+    data: ?Row,
     last_lsn: ?u64,
     timestamp: ?Io.Timestamp,
     xid: ?u32,
@@ -40,15 +39,17 @@ pub const ParseResponse = struct {
     }
 };
 
-pub const ColumnDef = struct {
+const Row = struct {};
+
+pub const Columns = std.ArrayList(struct {
     name: []const u8,
     is_key: bool,
-};
+});
 
-pub const TableDef = struct {
+pub const Table = struct {
     namespace: []const u8,
     name: []const u8,
-    columns: std.ArrayList(ColumnDef),
+    columns: Columns,
 
     pub fn deinit(self: *@This(), allocator: mem.Allocator) void {
         for (self.columns.items) |*col| { allocator.free(col.name); }
@@ -67,32 +68,31 @@ const Action = enum(u8) {
     Delete,
 };
 
-pub const PgOutput = struct {
+pub const Parser = struct {
     allocator: mem.Allocator,
 
-    table_reg: std.hash_map.HashMap(u32, TableDef, std.hash_map.AutoContext(u32), 80),
+    registry: std.hash_map.HashMap(u32, Table, std.hash_map.AutoContext(u32), 80),
 
     pub fn init(allocator: mem.Allocator) @This() {
         return .{
             .allocator = allocator,
-            .table_reg = .init(allocator)
+            .registry = .init(allocator)
         };
     }
 
     pub fn deinit(self: *@This()) void {
-        var it = self.table_reg.iterator(); 
-        while (it.next()) |table_reg| { table_reg.value_ptr.*.deinit(self.allocator); }
-        self.table_reg.clearAndFree();
-        self.table_reg.deinit();
+        var it = self.registry.iterator(); 
+        while (it.next()) |table| { table.value_ptr.*.deinit(self.allocator); }
+        self.registry.clearAndFree();
+        self.registry.deinit();
     }
 
-    pub fn clear(self: *@This()) void {
-        var it = self.table_reg.iterator(); 
-        while (it.next()) |table_reg| { table_reg.value_ptr.*.deinit(self.allocator); }
-        self.table_reg.clearRetainingCapacity();
-    }
+    pub const ParseError = error{
+    InvalidMessage,
+    InvalidMapType,
+    } || Io.Reader.Error || Io.Reader.DelimiterError || InitContextColumnsError || ParseTupleDataError;
 
-    pub fn decode(self: *@This(), payload: []const u8) !?ParseResponse {
+    pub fn parse(self: *@This(), payload: []const u8) ParseError!?ParseResponse {
         var response: ParseResponse = .empty; 
 
         if (payload.len == 0) return response;
@@ -131,12 +131,12 @@ pub const PgOutput = struct {
 
                 const namespace = try reader.takeDelimiter(0);
                 if (namespace == null) {
-                    return PgError.InvalidMessage;
+                    return ParseError.InvalidMessage;
                 }
 
                 const rel_name = try reader.takeDelimiter(0);
                 if (rel_name == null) {
-                    return PgError.InvalidMessage;
+                    return ParseError.InvalidMessage;
                 }
 
                 const repl_ident = try reader.takeByte();
@@ -144,8 +144,7 @@ pub const PgOutput = struct {
 
                 const num_columns = try reader.takeInt(u16, .big);
 
-                // const columns = try self.readSchemaKeys(table_name);
-                var columns = std.ArrayList(ColumnDef).empty;
+                var columns: Columns = .empty;
 
                 var i: u16 = 0;
                 while (i < num_columns) : (i += 1) {
@@ -154,7 +153,7 @@ pub const PgOutput = struct {
                     // col name
                     const column_name = try reader.takeDelimiter(0);
                     if (column_name == null) {
-                        return PgError.InvalidMessage;
+                        return ParseError.InvalidMessage;
                     }
 
                     // type_id
@@ -166,12 +165,12 @@ pub const PgOutput = struct {
                     try columns.append(self.allocator, .{ .name = try self.allocator.dupe(u8, column_name.?), .is_key = flag == 1 });
                 }
 
-                var existing_reg = self.table_reg.fetchRemove(rel_id);
+                var existing_reg = self.registry.fetchRemove(rel_id);
                 if (existing_reg) |*kv| {
                     kv.value.deinit(self.allocator);
                 }
 
-                try self.table_reg.put(rel_id, .{
+                try self.registry.put(rel_id, .{
                     .namespace = try self.allocator.dupe(u8, namespace.?),
                     .name = try self.allocator.dupe(u8, rel_name.?),
                     .columns = columns,
@@ -188,12 +187,11 @@ pub const PgOutput = struct {
                     std.debug.print("Error: Received insert with invalid tuple type: {c}\n", .{tuple_type});
                 }
 
-
-                if (self.table_reg.get(rel_id)) |table| {
+                if (self.registry.get(rel_id)) |table| {
                     const columns = try initContextColumns(self.allocator, table);
 
                     response.data = .{
-                        .table_name = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{table.namespace, table.name}),
+                        .table_name = try self.allocator.print("{s}.{s}", .{table.namespace, table.name}),
                         .action = 1,
                         .columns = try self.parseTupleData(&reader, columns, .Insert),
                     };
@@ -207,7 +205,7 @@ pub const PgOutput = struct {
                 const rel_id = try reader.takeInt(u32, .big);
                 var tuple_type = try reader.takeByte();
 
-                if (self.table_reg.get(rel_id)) |table| {
+                if (self.registry.get(rel_id)) |table| {
                     var columns = try initContextColumns(self.allocator, table);
                     if (tuple_type == 'O' or tuple_type == 'K') {
                         columns = try self.parseTupleData(&reader, columns, .UpdateOld);
@@ -235,11 +233,11 @@ pub const PgOutput = struct {
 
                 const tuple_type = try reader.takeByte();
 
-                if (self.table_reg.get(rel_id)) |table| {
+                if (self.registry.get(rel_id)) |table| {
                     const columns = try initContextColumns(self.allocator, table);
                     if (tuple_type == 'O' or tuple_type == 'K') {
                         response.data = .{
-                            .table_name = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{table.namespace, table.name}),
+                            .table_name = try self.allocator.print("{s}.{s}", .{table.namespace, table.name}),
                             .action = 3,
                             .columns = try self.parseTupleData(&reader, columns, .Delete),
                         };
@@ -258,7 +256,7 @@ pub const PgOutput = struct {
 
                 const prefix = try reader.takeDelimiter(0);
                 if (prefix == null) {
-                    return PgError.InvalidMessage;
+                    return ParseError.InvalidMessage;
                 }
 
                 const content_len = try reader.takeInt(u32, .big);
@@ -270,33 +268,33 @@ pub const PgOutput = struct {
                 if (mem.eql(u8, prefix.?, "ergo_meta")) {
                     var it = mem.splitAny(u8, content, ",");
 
-                    const user_id_str = it.next() orelse return error.InvalidMapType;
-                    const ip_address_str = it.next() orelse return error.InvalidMapType;
+                    const user_id_str = it.next() orelse return ParseError.InvalidMapType;
+                    const ip_address_str = it.next() orelse return ParseError.InvalidMapType;
 
                     var user_id_it = mem.splitAny(u8, user_id_str, ":");
                     var ip_address_it = mem.splitAny(u8, ip_address_str, ":");
 
-                    const user_id_key_str = user_id_it.next() orelse return error.InvalidMapType;
-                    const ip_address_key_str = ip_address_it.next() orelse return error.InvalidMapType;
+                    const user_id_key_str = user_id_it.next() orelse return ParseError.InvalidMapType;
+                    const ip_address_key_str = ip_address_it.next() orelse return ParseError.InvalidMapType;
 
                     const user_id_key = mem.trim(u8, user_id_key_str, " ");
                     const ip_address_key = mem.trim(u8, ip_address_key_str, " ");
 
                     if (!mem.eql(u8, user_id_key, "\"user_id\"")) {
-                        return error.InvalidMapType;
+                        return ParseError.InvalidMapType;
                     }
 
                     if (!mem.eql(u8, ip_address_key, "\"ip\"")) {
-                        return error.InvalidMapType;
+                        return ParseError.InvalidMapType;
                     }
 
-                    const user_id_value_str = user_id_it.next() orelse return error.InvalidMapType;
-                    const ip_address_value_str = ip_address_it.next() orelse return error.InvalidMapType;
+                    const user_id_value_str = user_id_it.next() orelse return ParseError.InvalidMapType;
+                    const ip_address_value_str = ip_address_it.next() orelse return ParseError.InvalidMapType;
 
                     const user_id_value = mem.trim(u8, mem.trim(u8, user_id_value_str, " "), "\"");
                     const ip_address_value = mem.trim(u8, mem.trim(u8, ip_address_value_str, " "), "\"");
 
-                    const check_str = try std.fmt.allocPrint(self.allocator, "{s}: \"{s}\", {s}: \"{s}\"", .{user_id_key, user_id_value, ip_address_key, ip_address_value});
+                    const check_str = try self.allocator.print("{s}: \"{s}\", {s}: \"{s}\"", .{user_id_key, user_id_value, ip_address_key, ip_address_value});
                     defer self.allocator.free(check_str);
                     assert(mem.eql(u8, check_str, content));
 
@@ -329,11 +327,16 @@ pub const PgOutput = struct {
         return null;
     }
 
-    fn parseTupleData(self: *@This(), reader: *Io.Reader, columns: std.ArrayList(types.ColumnChange), action: Action) !std.ArrayList(types.ColumnChange) {
+    const ParseTupleDataError = error{
+    ColumnMismatch,
+    UnknownTupleFormat
+    } || Io.Reader.Error || Allocator.Error;
+
+    fn parseTupleData(self: *@This(), reader: *Io.Reader, columns: std.ArrayList(types.ColumnChange), action: Action) ParseTupleDataError!std.ArrayList(types.ColumnChange) {
         const num_columns = try reader.takeInt(u16, .big);
 
         if (num_columns > columns.items.len) {
-            return error.ColumnMismatch;
+            return ParseTupleDataError.ColumnMismatch;
         }
 
         for (columns.items) |*col| {
@@ -375,7 +378,7 @@ pub const PgOutput = struct {
                         },
                     }
                 },
-                else => return error.UnknownTupleFormat,
+                else => return ParseTupleDataError.UnknownTupleFormat,
             }
         }
 
@@ -384,7 +387,9 @@ pub const PgOutput = struct {
 
 };
 
-fn initContextColumns(allocator: mem.Allocator, table_def: TableDef) !std.ArrayList(types.ColumnChange) {
+const InitContextColumnsError = Allocator.Error;
+
+fn initContextColumns(allocator: Allocator, table_def: Table) InitContextColumnsError!std.ArrayList(types.ColumnChange) {
     var columns: std.ArrayList(types.ColumnChange) = .empty;
     errdefer {
         columns.clearAndFree(allocator);
@@ -406,8 +411,9 @@ fn initContextColumns(allocator: mem.Allocator, table_def: TableDef) !std.ArrayL
     return columns;
 }
 
-fn setupParser(allocator: mem.Allocator) !PgOutput {
-    var cols = std.ArrayList(ColumnDef).empty;
+// used for testing
+fn setupParser(allocator: mem.Allocator) !Parser {
+    var cols: Columns = .empty;
     try cols.ensureUnusedCapacity(allocator, 6);
     try cols.append(allocator, .{ .name = try allocator.dupe(u8, "id"), .is_key = true });
     try cols.append(allocator, .{ .name = try allocator.dupe(u8, "address_line_1"), .is_key = true });
@@ -416,8 +422,8 @@ fn setupParser(allocator: mem.Allocator) !PgOutput {
     try cols.append(allocator, .{ .name = try allocator.dupe(u8, "city"), .is_key = true });
     try cols.append(allocator, .{ .name = try allocator.dupe(u8, "country"), .is_key = true });
 
-    var table_reg = std.AutoHashMap(u32, TableDef).init(allocator);
-    try table_reg.put(16390, .{
+    var registry = std.AutoHashMap(u32, Table).init(allocator);
+    try registry.put(16390, .{
         .namespace = try allocator.dupe(u8, "public"),
         .name = try allocator.dupe(u8, "addresses"),
         .columns = cols,
@@ -425,7 +431,7 @@ fn setupParser(allocator: mem.Allocator) !PgOutput {
 
     return .{
         .allocator = allocator,
-        .table_reg = table_reg,
+        .registry = registry,
     };
 }
 
@@ -442,7 +448,7 @@ test "parsePgOutput: maps BEGIN correctly" {
     var parser = try setupParser(allocator);
     defer parser.deinit();
 
-    var result = try parser.decode(commit_bytes);
+    var result = try parser.parse(commit_bytes);
     defer {
         if (result) |*res| {
             res.deinit(allocator);
@@ -475,7 +481,7 @@ test "parsePgOutput: maps METADATA correctly" {
     var parser = try setupParser(allocator);
     defer parser.deinit();
 
-    var result = try parser.decode(metadata_bytes);
+    var result = try parser.parse(metadata_bytes);
     defer {
         if (result) |*res| {
             res.deinit(allocator);
@@ -504,19 +510,19 @@ test "parsePgOutput: maps RELATION correctly" {
     defer allocator.free(insert_bytes);
     _ = try std.fmt.hexToBytes(insert_bytes, insert_hex);
 
-    var parser = PgOutput.init(allocator);
+    var parser = Parser.init(allocator);
     defer parser.deinit();
 
-    var result = try parser.decode(insert_bytes);
+    var result = try parser.parse(insert_bytes);
     defer {
         if (result) |*res| {
             res.deinit(allocator);
         }
     }
 
-    try testing.expectEqual(1, parser.table_reg.count());
+    try testing.expectEqual(1, parser.registry.count());
 
-    const def = parser.table_reg.get(16390);
+    const def = parser.registry.get(16390);
 
     try testing.expectEqual(true, def != null);
 
@@ -556,7 +562,7 @@ test "parsePgOutput: maps INSERT correctly" {
     var parser = try setupParser(allocator);
     defer parser.deinit();
 
-    var result = try parser.decode(insert_bytes);
+    var result = try parser.parse(insert_bytes);
     defer {
         if (result) |*res| {
             res.deinit(allocator);
@@ -632,7 +638,7 @@ test "parsePgOutput: maps UPDATE correctly" {
     var parser = try setupParser(allocator);
     defer parser.deinit();
 
-    var result = try parser.decode(update_bytes);
+    var result = try parser.parse(update_bytes);
     defer {
         if (result) |*res| {
             res.deinit(allocator);
@@ -704,7 +710,7 @@ test "parsePgOutput: maps DELETE correctly" {
     var parser = try setupParser(allocator);
     defer parser.deinit();
 
-    var result = try parser.decode(delete_bytes);
+    var result = try parser.parse(delete_bytes);
     defer {
         if (result) |*res| {
             res.deinit(allocator);
@@ -777,7 +783,7 @@ test "parsePgOutput: maps COMMIT correctly" {
     var parser = try setupParser(allocator);
     defer parser.deinit();
 
-    var result = try parser.decode(insert_bytes);
+    var result = try parser.parse(insert_bytes);
     defer {
         if (result) |*res| {
             res.deinit(allocator);
@@ -807,7 +813,7 @@ test "parseTupleData: correct parsing of input" {
     var parser = try setupParser(allocator);
     defer parser.deinit();
 
-    const columns = try initContextColumns(allocator, parser.table_reg.get(16390).?);
+    const columns = try initContextColumns(allocator, parser.registry.get(16390).?);
 
     var result = try parser.parseTupleData(&reader, columns, .Insert);
     defer {
@@ -835,7 +841,7 @@ test "clear: ensure context correctly" {
     defer allocator.free(commit_bytes);
     _ = try std.fmt.hexToBytes(commit_bytes, commit_hex);
 
-    var result = try parser.decode(commit_bytes);
+    var result = try parser.parse(commit_bytes);
 
     result.?.ip_address = try allocator.dupe(u8, "192.168.1.50");
     result.?.user_id = try allocator.dupe(u8, "42");

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 
 const Io = std.Io;
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const posix = std.posix;
 const testing = std.testing;
 
@@ -10,15 +11,13 @@ const assert = std.debug.assert;
 
 const phantom = @import("phantom");
 
-const _conn = @import("conn.zig");
 const packet = @import("packet.zig");
 const Stream = @import("stream.zig").Stream;
 const t = @import("t.zig");
 const types = @import("types.zig");
 
-const Conn = _conn.Conn;
+const Conn = @import("conn.zig").Conn;
 const Error = @import("error.zig").Error;
-const PgError = @import("root.zig").PgError;
 
 // to everyone else, this is our reader
 pub const Reader = ReaderT(Stream);
@@ -41,7 +40,7 @@ fn ReaderT(comptime T: type) type {
         // Current active allocator. This will normally reference `default_allocator`
         // but a query can provide a specific allocator to use for the processing
         // of said query. (via startFlow)
-        allocator: mem.Allocator,
+        allocator: Allocator,
 
         // Exists for the lifetime of the reader, but normally references this, but
         // for messages that don't fit, we'll allocate memory dynamically and
@@ -59,7 +58,9 @@ fn ReaderT(comptime T: type) type {
 
         stream: T,
 
-        pub fn init(allocator: mem.Allocator, size: usize, conn_stream: T) !@This() {
+        pub const InitError = Allocator.Error;
+
+        pub fn init(allocator: Allocator, size: usize, conn_stream: T) InitError!@This() {
             const static = try allocator.alloc(u8, size);
             return .{
                 .buf = static,
@@ -76,17 +77,55 @@ fn ReaderT(comptime T: type) type {
             self.allocator.free(self.static);
         }
 
+        pub const StartWALFlowError = Stream.WriteAllError || Allocator.Error;
+
+        pub fn startWALFlow(self: *@This(), wal_name: []const u8, timeout_ms: i32) StartWALFlowError!void {
+            const query = try self.allocator.print("START_REPLICATION SLOT {s} LOGICAL 0/0 (proto_version '1', publication_names 'db_pub', messages 'true');", .{wal_name});
+            defer self.allocator.free(query);
+
+            const msg_len: u32 = @as(u32, @intCast(query.len)) + 4 + 1;
+            var len_buf: [4]u8 = undefined;
+            mem.writeInt(u32, &len_buf, msg_len, .big);
+
+            try self.stream.writeAll("Q");
+            try self.stream.writeAll(&len_buf);
+            try self.stream.writeAll(query);
+            try self.stream.writeAll(&[_]u8{0});
+
+            self.startFlow(timeout_ms);
+        }
+
         // Between a call to startFlow and endFlow, the reader can re-use any
         // dynamic buffer it creates. The idea beind this is that if reading 1 row
         // requires more than static.len other rows within the same result might
         // as well.
-        pub fn startFlow(self: *@This(), timeout_ms: ?i32) !void {
+        pub fn startFlow(self: *@This(), timeout_ms: ?i32) void {
             if (timeout_ms) |timeout_val| {
                 self.timeout_ms = timeout_val;
             }
         }
 
-        pub fn endFlow(self: *@This()) !void {
+        pub const EndWALFlowError = Allocator.Error || Stream.WriteAllError || EndFlowError;
+
+        pub fn endWALFlow(self: *@This(), wal_name: []const u8) EndWALFlowError!void {
+            const query = try self.allocator.print("DROP_REPLICATION SLOT {s};", .{wal_name});
+            defer self.allocator.free(query);
+
+            const msg_len: u32 = @as(u32, @intCast(query.len)) + 4 + 1;
+            var len_buf: [4]u8 = undefined;
+            mem.writeInt(u32, &len_buf, msg_len, .big);
+
+            try self.stream.writeAll("Q");
+            try self.stream.writeAll(&len_buf);
+            try self.stream.writeAll(query);
+            try self.stream.writeAll(&[_]u8{0});
+
+            try self.endFlow();
+        }
+
+        pub const EndFlowError = Allocator.Error;
+
+        pub fn endFlow(self: *@This()) EndFlowError!void {
             const buf = self.buf;
 
             if (self.static.ptr == buf.ptr) {
@@ -134,45 +173,15 @@ fn ReaderT(comptime T: type) type {
             self.timeout_ms = default_timeout_ms;
         }
 
-        pub fn startWALFlow(self: *@This(), wal_name: []const u8, timeout_ms: i32) !void {
-            const query = try std.fmt.allocPrint(self.allocator, "START_REPLICATION SLOT {s} LOGICAL 0/0 (proto_version '1', publication_names 'db_pub', messages 'true');", .{wal_name});
-            defer self.allocator.free(query);
-
-            const msg_len: u32 = @as(u32, @intCast(query.len)) + 4 + 1;
-            var len_buf: [4]u8 = undefined;
-            mem.writeInt(u32, &len_buf, msg_len, .big);
-
-            try self.stream.writeAll("Q");
-            try self.stream.writeAll(&len_buf);
-            try self.stream.writeAll(query);
-            try self.stream.writeAll(&[_]u8{0});
-
-            try self.startFlow(timeout_ms);
-        }
-
-        pub fn endWALFlow(self: *@This(), wal_name: []const u8) !void {
-            const query = try std.fmt.allocPrint(self.allocator, "DROP_REPLICATION SLOT {s};", .{wal_name});
-            defer self.allocator.free(query);
-
-            const msg_len: u32 = @as(u32, @intCast(query.len)) + 4 + 1;
-            var len_buf: [4]u8 = undefined;
-            mem.writeInt(u32, &len_buf, msg_len, .big);
-
-            try self.stream.writeAll("Q");
-            try self.stream.writeAll(&len_buf);
-            try self.stream.writeAll(query);
-            try self.stream.writeAll(&[_]u8{0});
-
-            try self.endFlow();
-        }
-
         pub const NextError = ReadError;
 
         pub fn next(self: *@This()) NextError!Message {
             return self.buffered(self.pos, false) orelse self.read(false);
         }
 
-        pub const ReadError = Stream.ReadWithTimeoutError;
+        pub const ReadError = error{
+        Closed
+        } || Stream.ReadWithTimeoutError || Allocator.Error;
 
         fn read(self: *@This(), error_peek: bool) ReadError!Message {
             // Every PG message has 1 type byte followed by a 4 byte length prefix.
@@ -232,7 +241,7 @@ fn ReaderT(comptime T: type) type {
 
                 const n = try self.stream.readWithTimeout(buf[pos..], self.timeout_ms);
                 if (n == 0) {
-                    return error.Closed;
+                    return ReadError.Closed;
                 }
                 pos += n;
                 if (self.buffered(pos, error_peek)) |msg| {
@@ -338,7 +347,7 @@ test "Reader: next" {
         const msg = try reader.next();
         try testing.expectEqual(1, msg.type);
         try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 19 }, msg.data);
-        try testing.expectError(error.Closed, reader.next());
+        try testing.expectError(Reader.NextError.Closed, reader.next());
     }
 
     {
@@ -454,7 +463,7 @@ test "Reader: fuzz" {
                 buf = buf[l..];
             }
 
-            try reader.startFlow(null);
+            reader.startFlow(null);
             defer reader.endFlow() catch unreachable;
 
             {
@@ -510,7 +519,7 @@ test "Reader: fuzz" {
                 try testing.expectEqual(9, msg.type);
                 try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 }, msg.data);
             }
-            try testing.expectError(error.Closed, reader.next());
+            try testing.expectError(Reader.NextError.Closed, reader.next());
         }
     }
 }
@@ -586,7 +595,7 @@ test "Reader: start/endFlow basic" {
     var reader = R.init(allocator, 5, &s) catch unreachable;
     defer reader.deinit();
 
-    try reader.startFlow(null);
+    reader.startFlow(null);
     const msg1 = try reader.next();
     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, msg1.data);
 
@@ -620,7 +629,7 @@ test "Reader: start/endFlow overread into static" {
     var reader = R.init(allocator, 7, &s) catch unreachable;
     defer reader.deinit();
 
-    try reader.startFlow(null);
+    reader.startFlow(null);
     const msg1 = try reader.next();
     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, msg1.data);
 
@@ -661,7 +670,7 @@ test "Reader: start/endFlow large overread" {
     var reader = R.init(allocator, 7, &s) catch unreachable;
     defer reader.deinit();
 
-    try reader.startFlow(null);
+    reader.startFlow(null);
     const msg1 = try reader.next();
     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, msg1.data);
 
@@ -701,7 +710,7 @@ test "Reader: start/endFlow large overread with flow-specific allocator" {
     var reader = R.init(allocator, 7, &s) catch unreachable;
     defer reader.deinit();
 
-    try reader.startFlow(null);
+    reader.startFlow(null);
     const msg1 = try reader.next();
     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, msg1.data);
 
@@ -729,7 +738,7 @@ test "Reader: startFlow with dynamic allocation into deinit " {
     var reader = R.init(allocator, 7, &s) catch unreachable;
     defer reader.deinit();
 
-    try reader.startFlow(null);
+    reader.startFlow(null);
     const msg1 = try reader.next();
     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, msg1.data);
 }
@@ -752,7 +761,7 @@ test "Reader: read with timeout" {
 
     const R = ReaderT(*Stream);
 
-    var conn_stream = try Stream.init(allocator, io, .{ .port = null, .host = socket, .database = "db", .application_name = "Ergo test", .startup_parameters = null });
+    var conn_stream = try Stream.init(allocator, io, .{ .port = null, .host = socket, .tls = .off });
     defer allocator.free(conn_stream.buffer);
 
     const socket_handle = conn_stream.stream.socket.handle;
@@ -769,6 +778,6 @@ test "Reader: read with timeout" {
     var reader = R.init(allocator, 1, &conn_stream) catch unreachable;
     defer reader.deinit();
 
-    try reader.startFlow(250);
+    reader.startFlow(250);
     try testing.expectError(error.Timeout, reader.next());
 }

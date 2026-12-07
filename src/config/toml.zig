@@ -10,10 +10,11 @@ const fmt = std.fmt;
 const posix = std.posix;
 const Environ = Environ;
 
+const ssl = @import("ssl");
+
 const root = @import("root.zig");
 const Config = root.Config;
 const TestPauseOptions = root.TestPauseOptions;
-const SslMode = root.SslMode;
 
 const Entry = struct {
     path: []const []const u8,
@@ -294,7 +295,7 @@ const TestConfig = struct {
         host: []const u8,
         port: u16,
         tls: bool,
-        sslmode: SslMode,
+        sslmode: ssl.TLS,
     };
 
     const AppConfig = struct {

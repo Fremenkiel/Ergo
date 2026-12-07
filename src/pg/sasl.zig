@@ -52,6 +52,7 @@ pub const SASL = struct {
     }
 
     pub const ServerResponseError = error{
+    InvalidLength,
     InvalidNoncePrefix,
     MissingSalt,
     InvalidSaltPrefix,
@@ -62,7 +63,7 @@ pub const SASL = struct {
 
     pub fn serverResponse(self: *SASL, data: []const u8) ServerResponseError!void {
         if (data.len < 8) {
-            return error.InvalidLength;
+            return ServerResponseError.InvalidLength;
         }
 
         // Specification states the attribute positions are fixed, so we expect r=X,s=Y,i=Z

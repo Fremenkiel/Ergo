@@ -2,6 +2,7 @@ const std = @import("std");
 
 const Io = std.Io;
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const assert = std.debug.assert;
@@ -40,13 +41,15 @@ pub const PgClient = struct {
     last_lsn: u64 = 0,
     last_timestamp: i64 = 0,
 
-    server_status: pg.packet.ServerPacket,
+    server_status: pg.ServerPacket,
 
-    parser: pg.parser.PgOutput,
+    parser: pg.Parser,
 
     conn: *pg.Conn,
 
-    pub fn init(allocator: mem.Allocator, io: Io, conf: Config) !*PgClient{
+    pub const InitError = Allocator.Error || ConnectError;
+
+    pub fn init(allocator: mem.Allocator, io: Io, conf: Config) InitError!*@This(){
         var self = try allocator.create(@This());
         self.* = .{
             .allocator = allocator,
@@ -58,10 +61,10 @@ pub const PgClient = struct {
         };
         errdefer allocator.destroy(self);
 
-        try self.connect(allocator, io);
+        try self.connect();
         errdefer self.deinit();
 
-        return *self;
+        return self;
     }
 
     pub fn deinit(self: *@This()) void {
@@ -76,13 +79,23 @@ pub const PgClient = struct {
         self.conn.cancel();
     }
 
-    pub fn startFlow(self: *@This(), wal: []const u8, timeout_ms: i32) !void {
+    pub const StartFlowError = pg.Reader.StartWALFlowError;
+
+    pub fn startFlow(self: *@This(), wal: []const u8, timeout_ms: i32) StartFlowError!void {
         try self.conn.reader.startWALFlow(wal, timeout_ms);
     }
 
-    pub fn endFlow(self: *@This()) !void {
-        try self.conn.reader.endWALFlow(self.wal);
+    pub const EndFlowError = pg.Reader.EndWALFlowError;
+
+    pub fn endFlow(self: *@This(), wal: []const u8) EndFlowError!void {
+        try self.conn.reader.endWALFlow(wal);
     }
+
+    pub const ReadWALError = error{
+    PostgresReplicationError,
+    TransactionErrorState,
+    TransactionStateUnknown,
+    } || pg.Reader.NextError || pg.Parser.ParseError || Allocator.Error || pg.Conn.SendStandbyStatusUpdateError || Io.Writer.Error;
 
     pub fn readWAL(self: *@This()) !?types.Transaction {
         var transaction: ?types.Transaction = null;
@@ -124,7 +137,7 @@ pub const PgClient = struct {
 
                             const payload = msg.data[25..];
 
-                            const parse_response = try self.parser.decode(payload);
+                            const parse_response = try self.parser.parse(payload);
 
                             if (parse_response) |res| {
                                 if (res.data) |row| {
@@ -190,9 +203,9 @@ pub const PgClient = struct {
                 'E' => {
                     const pg_err = pg.Error.init(msg.data);
                     std.log.debug("{s}", .{ pg_err.code});
-                    const err_msg = try std.fmt.allocPrint(self.allocator, "Error from server! Code: {s}, Message: {s}\n", .{pg_err.code, pg_err.message});
+                    const err_msg = try self.allocator.print("Error from server! Code: {s}, Message: {s}\n", .{pg_err.code, pg_err.message});
                     try std.Io.File.stderr().writeStreamingAll(self.io, err_msg);
-                    return PgClientError.PostgresReplicationError;
+                    return ReadWALError.PostgresReplicationError;
                 },
                 'c' => {
                     assert(msg.len == 4);
@@ -218,8 +231,8 @@ pub const PgClient = struct {
                         'T' => {
                             // In Transaction
                         },
-                        'E' => return PgClientError.TransactionErrorState,
-                        else => return PgClientError.TransactionStateUnknown,
+                        'E' => return ReadWALError.TransactionErrorState,
+                        else => return ReadWALError.TransactionStateUnknown,
                     }
 
                     return null;
@@ -231,11 +244,15 @@ pub const PgClient = struct {
         }
     }
 
-    pub fn sendCopyDone(self: *@This()) !void {
-        try pg.protocol.CopyDone.write(&self.conn.stream);
+    pub const SendCopyDoneError = pg.CopyDone.WriteError;
+
+    pub fn sendCopyDone(self: *@This()) SendCopyDoneError!void {
+        try pg.CopyDone.write(&self.conn.stream);
     }
 
-    pub fn connect(self: *@This()) !void {
+    pub const ConnectError = pg.Conn.InitError || pg.Conn.AuthError;
+
+    pub fn connect(self: *@This()) ConnectError!void {
         var conn = try self.allocator.create(pg.Conn);
         conn.* = pg.Conn.init(self.io, self.allocator, .{
             .host = self.config.host,
@@ -246,6 +263,7 @@ pub const PgClient = struct {
             .tls = self.config.sslmode,
             .application_name = self.config.application_name,
             .timeout_ms = self.config.timeout_ms,
+            .startup_parameters = null,
         }) catch |err| {
             std.debug.print("Failed to connect: {}\n", .{err});
             return err;
@@ -257,7 +275,9 @@ pub const PgClient = struct {
         self.conn = conn;
     }
 
-    pub fn reconnect(self: *@This()) !void {
+    pub const ReconnectError = ConnectError;
+
+    pub fn reconnect(self: *@This()) ReconnectError!void {
         self.conn.deinit();
         self.allocator.destroy(self.conn);
 

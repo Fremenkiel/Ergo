@@ -9,6 +9,8 @@ const pg = @import("pg");
 const pg_client = @import("pg_client.zig");
 const types = @import("types");
 
+const PgClient = pg_client.PgClient;
+
 pub const AllTypesColumn = enum { 
     id,
     col_int2,
@@ -86,7 +88,7 @@ pub const ChClient = struct {
     }
 };
 
-pub const PgClient = struct {
+pub const TestPgClient = struct {
     allocator: mem.Allocator,
     io: Io,
 
@@ -95,12 +97,12 @@ pub const PgClient = struct {
 
     opts: void,
 
-    server_status: pg.packet.ServerPacket,
-    parser: pg.parser.PgOutput,
+    server_status: pg.ServerPacket,
+    parser: pg.Parser,
 
     conn: *bool,
 
-    pub fn init(allocator: mem.Allocator, io: Io, responses: std.ArrayList(types.Transaction)) !@This() {
+    pub fn init(allocator: mem.Allocator, io: Io, responses: std.ArrayList(types.Transaction)) PgClient.InitError!@This() {
         const conn = try allocator.create(bool);
         conn.* = true;
         return .{
@@ -122,20 +124,22 @@ pub const PgClient = struct {
         self.allocator.destroy(self.conn);
     }
 
-    pub fn startFlow(self: *@This(), timeout_ms: i32) !void {
+    pub fn startFlow(self: *@This(), wal: []const u8, timeout_ms: i32) PgClient.StartFlowError!void {
         _ = timeout_ms;
-        if (!self.conn.*) return pg.PgError.WalConnectionNotInitialized;
+        _ = wal;
+        if (!self.conn.*) return PgClient.StartFlowError.WriteFailed;
     }
 
-    pub fn endFlow(self: *@This()) !void {
-        if (!self.conn.*) return pg.PgError.WalConnectionNotInitialized;
+    pub fn endFlow(self: *@This(), wal: []const u8) PgClient.EndFlowError!void {
+        _ = wal;
+        if (!self.conn.*) return PgClient.EndFlowError.WriteFailed;
     }
 
-    pub fn sendCopyDone(self: *@This()) !void {
+    pub fn sendCopyDone(self: *@This()) PgClient.SendCopyDoneError!void {
         self.server_status = .ReadyForQuery;
     }
 
-    pub fn readWAL(self: *@This()) error{Timeout,WouldBlock,Canceled}!?types.Transaction {
+    pub fn readWAL(self: *@This()) PgClient.ReadWALError!?types.Transaction {
         if (self.peek == self.responses.items.len) {
             return null;
         }
@@ -147,16 +151,13 @@ pub const PgClient = struct {
         return response;
     }
 
-    pub fn connect(allocator: mem.Allocator, io: Io, opts: anytype) !*bool {
-        _ = io;
-        _ = opts;
-
-        const new_conn = try allocator.create(bool);
+    pub fn connect(self: *@This()) PgClient.ConnectError!*bool {
+        const new_conn = try self.allocator.create(bool);
         new_conn.* = true;
         return new_conn;
     }
 
-    pub fn reconnect(self: *@This()) !void {
+    pub fn reconnect(self: *@This()) PgClient.ReconnectError!void {
         const new_conn = try self.allocator.create(bool);
         new_conn.* = true;
     }

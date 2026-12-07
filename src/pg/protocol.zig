@@ -2,12 +2,12 @@ const std = @import("std");
 
 const Io = std.Io;
 const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const conn = @import("conn.zig");
 const root = @import("root.zig");
 
-const PgConfig = root.PgConfig;
 const Stream = @import("stream.zig").Stream;
 
 const user_key = "user";
@@ -16,9 +16,6 @@ const application_name_key = "application_name";
 const replication_key = "replication";
 const replication_value = "database";
 
-
-// Custom assert to ensure correct error testing. 
-// Should be replaced with native zig handling if implemented.
 fn assert(check: bool, err: anyerror) !void {
     if (!check) return err;
 }
@@ -44,7 +41,9 @@ pub fn StartupMessageT(comptime ProtocolStream: type) type {
     return struct {
         const startup_message_protocol: []const u8 = &[_]u8{ 0, 3, 0, 0 };
 
-        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, opts: StartupMessageOpts) !void {
+        pub const WriteError = Io.Writer.Error || Allocator.Error || ProtocolStream.WriteAllError;
+
+        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, opts: StartupMessageOpts) WriteError!void {
             var payload_len: u64 = 4 + 1; // len + end zero
             payload_len += startup_message_protocol.len;
             payload_len += user_key.len + opts.username.len + 2;
@@ -106,24 +105,24 @@ pub fn StartupMessageT(comptime ProtocolStream: type) type {
     };
 }
 
-pub const SASLResponseError = ProtocolError;
-
 pub const SASLResponse = SASLResponseT(Stream);
 
 pub fn SASLResponseT(comptime ProtocolStream: type) type {
     return struct {
-        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, data: []const u8) SASLResponseError!void {
+        pub const WriteError = ProtocolError || Io.Writer.Error || Allocator.Error || ProtocolStream.WriteAllError;
+
+        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, data: []const u8) WriteError!void {
             // 4 +   N
             // len + $data
             const payload_len = 4 + data.len;
 
             const total_length = payload_len + 1;
-            try assert(total_length == @sizeOf(u8) + @sizeOf(u32) + data.len, SASLResponseError.InvalidMessageLength);
+            if (total_length != @sizeOf(u8) + @sizeOf(u32) + data.len) return WriteError.InvalidMessageLength;
 
             var buf: []u8 = undefined;
             buf = try allocator.alloc(u8, total_length);
             defer allocator.free(buf);
-            try assert(buf.len == total_length, SASLResponseError.InvalidBufferLength);
+            if (buf.len != total_length) return WriteError.InvalidBufferLength;
 
             var writer = Io.Writer.fixed(buf);
 
@@ -131,33 +130,33 @@ pub fn SASLResponseT(comptime ProtocolStream: type) type {
             try writer.writeInt(u32, @intCast(payload_len), .big);
             try writer.writeAll(data);
 
-            try assert(buf[0] == 'p', SASLResponseError.InvalidMessageType);
+            if (buf[0] != 'p') return WriteError.InvalidMessageType;
 
             try stream.writeAll(buf);
         }
     };
 }
 
-pub const SASLInitialResponseError = error{
-InvalidWrite
-} || ProtocolError;
-
 pub const SASLInitialResponse = SASLInitialResponseT(Stream);
 
 pub fn SASLInitialResponseT(comptime ProtocolStream: type) type {
     return struct {
-        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, response: []const u8, mechanism: []const u8) SASLInitialResponseError!void {
+        pub const WriteError = error{
+        InvalidWrite
+        } || ProtocolError || Io.Writer.Error || Allocator.Error || ProtocolStream.WriteAllError;
+
+        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, response: []const u8, mechanism: []const u8) WriteError!void {
             // 4 +   M          + 1 + 4             + R
             // len + $mechanism + 0 + $response.len + $response
             const payload_len = 9 + mechanism.len + response.len;
 
             const total_length = payload_len + 1;
-            try assert(total_length == @sizeOf(u8) + @sizeOf(u32) + mechanism.len + @sizeOf(u8) + @sizeOf(u32) + response.len, SASLInitialResponseError.InvalidMessageLength);
+            if (total_length != @sizeOf(u8) + @sizeOf(u32) + mechanism.len + @sizeOf(u8) + @sizeOf(u32) + response.len) return WriteError.InvalidMessageLength;
 
             var buf: []u8 = undefined;
             buf = try allocator.alloc(u8, total_length);
             defer allocator.free(buf);
-            try assert(buf.len == total_length, SASLInitialResponseError.InvalidBufferLength);
+            if (buf.len != total_length) return WriteError.InvalidBufferLength;
 
             var writer = Io.Writer.fixed(buf);
 
@@ -168,26 +167,26 @@ pub fn SASLInitialResponseT(comptime ProtocolStream: type) type {
             try writer.writeInt(u32, @intCast(response.len), .big);
             try writer.writeAll(response);
 
-            try assert(buf[0] == 'p', SASLInitialResponseError.InvalidMessageType);
+            if (buf[0] != 'p') return WriteError.InvalidMessageType;
 
             // -1 for index offset, +1 for the next byte.
-            try assert(buf[@sizeOf(u8) + @sizeOf(u32) + mechanism.len] == 0, ProtocolError.InvalidStringDelimitor);
+            if (buf[@sizeOf(u8) + @sizeOf(u32) + mechanism.len] != 0) return WriteError.InvalidStringDelimitor;
 
-            try assert(writer.end == total_length, ProtocolError.InvalidWrite);
+            if (writer.end != total_length) return WriteError.InvalidWrite;
 
             try stream.writeAll(buf);
         }
     };
 }
 
-pub const QueryError = ProtocolError;
-
 pub const Query = QueryT(Stream);
 
 pub fn QueryT(comptime ProtocolStream: type) type {
     return struct {
-        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, sql: []const u8) ProtocolError!void {
-            try assert(sql.len > 0, ProtocolError.InvalidData);
+        pub const WriteError = ProtocolError || Io.Writer.Error || Allocator.Error || ProtocolStream.WriteAllError;
+
+        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, sql: []const u8) WriteError!void {
+            if (sql.len <= 0) return ProtocolError.InvalidData;
 
             // 4   + S    + 1
             // len + $sql + 0
@@ -195,12 +194,12 @@ pub fn QueryT(comptime ProtocolStream: type) type {
 
             // +1 for the type field, 'Q'
             const total_length = payload_len + 1;
-            try assert(total_length == @sizeOf(u8) + @sizeOf(u32) + sql.len + @sizeOf(u8), ProtocolError.InvalidMessageLength);
+            if (total_length != @sizeOf(u8) + @sizeOf(u32) + sql.len + @sizeOf(u8)) return WriteError.InvalidMessageLength;
 
             var buf: []u8 = undefined;
             buf = try allocator.alloc(u8, total_length);
             defer allocator.free(buf);
-            try assert(buf.len == total_length, ProtocolError.InvalidBufferLength);
+            if (buf.len != total_length) return WriteError.InvalidBufferLength;
 
             var writer = Io.Writer.fixed(buf);
 
@@ -209,33 +208,33 @@ pub fn QueryT(comptime ProtocolStream: type) type {
             try writer.writeAll(sql);
             try writer.writeByte(0);
 
-            try assert(buf[0] == 'Q', ProtocolError.InvalidMessageType);
-            try assert(buf[buf.len - 1] == 0, ProtocolError.InvalidStringDelimitor);
+            if (buf[0] != 'Q') return WriteError.InvalidMessageType;
+            if (buf[buf.len - 1] != 0) return WriteError.InvalidStringDelimitor;
 
             try stream.writeAll(buf);
         }
     };
 }
 
-pub const PasswordMessageError = ProtocolError;
-
 pub const PasswordMessage = PasswordMessageT(Stream);
 
 pub fn PasswordMessageT(comptime ProtocolStream: type) type {
     return struct {
-        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, password: []const u8) PasswordMessageError!void {
+        pub const WriteError = ProtocolError || Io.Writer.Error || Allocator.Error || ProtocolStream.WriteAllError;
+
+        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, password: []const u8) WriteError!void {
             // +4 since the payload length includes the length itself
             // +1 for null terminated string
             const payload_len = password.len + 5;
 
             // +1 for the type field, 'p'
             const total_length = payload_len + 1;
-            try assert(total_length == @sizeOf(u8) + @sizeOf(u32) + password.len + @sizeOf(u8), PasswordMessageError.InvalidMessageLength);
+            if (total_length != @sizeOf(u8) + @sizeOf(u32) + password.len + @sizeOf(u8)) return WriteError.InvalidMessageLength;
 
             var buf: []u8 = undefined;
             buf = try allocator.alloc(u8, total_length);
             defer allocator.free(buf);
-            try assert(buf.len == total_length, PasswordMessageError.InvalidBufferLength);
+            if (buf.len != total_length) return WriteError.InvalidBufferLength;
 
             var writer = Io.Writer.fixed(buf);
 
@@ -244,8 +243,8 @@ pub fn PasswordMessageT(comptime ProtocolStream: type) type {
             try writer.writeAll(password);
             try writer.writeByte(0);
 
-            try assert(buf[0] == 'p', PasswordMessageError.InvalidMessageType);
-            try assert(buf[buf.len - 1] == 0, PasswordMessageError.InvalidStringDelimitor);
+            if (buf[0] != 'p') return WriteError.InvalidMessageType;
+            if (buf[buf.len - 1] != 0) return WriteError.InvalidStringDelimitor;
 
             try stream.writeAll(buf);
         }
@@ -256,7 +255,9 @@ pub const CopyDone = CopyDoneT(Stream);
 
 fn CopyDoneT(comptime ProtocolStream: type) type {
     return struct {
-        pub fn write(stream: *ProtocolStream) !void {
+        pub const WriteError = ProtocolStream.WriteAllError;
+
+        pub fn write(stream: *ProtocolStream) WriteError!void {
             var len_buf: [4]u8 = undefined;
             mem.writeInt(i32, &len_buf, 4, .big);
 
@@ -266,13 +267,16 @@ fn CopyDoneT(comptime ProtocolStream: type) type {
     };
 }
 
-pub const CommandCompleteError = ProtocolError;
 
 pub const CommandComplete = struct {
-    pub fn parse(data: []const u8) CommandCompleteError!?i64 {
-        try assert(data.len > 0, CommandCompleteError.InvalidData);
+    pub const ParseError = error{
+    InvalidAffectedCount
+    } || ProtocolError;
 
-        try assert(data[data.len - 1] == 0, CommandCompleteError.InvalidStringDelimitor);
+    pub fn parse(data: []const u8) ParseError!?i64 {
+        if (data.len <= 0) return ParseError.InvalidData;
+
+        if (data[data.len - 1] != 0) return ParseError.InvalidStringDelimitor;
 
         const buf = data[0 .. data.len - 1];
 
@@ -289,13 +293,9 @@ pub const CommandComplete = struct {
             return null;
         }
 
-        return std.fmt.parseInt(i64, buf[(i + 1)..], 10) catch CommandCompleteError.InvalidAffectedCount;
+        return std.fmt.parseInt(i64, buf[(i + 1)..], 10) catch ParseError.InvalidAffectedCount;
     }
 };
-
-pub const AuthenticationRequestError = error{
-AuthNotSupported
-} || ProtocolError;
 
 pub const AuthenticationRequest = union(enum) {
     ok: void,
@@ -308,8 +308,12 @@ pub const AuthenticationRequest = union(enum) {
         scram_sha_256_plus: bool = false,
     };
 
-    pub fn parse(data: []const u8) AuthenticationRequestError!AuthenticationRequest {
-        try assert(data.len >= 4, AuthenticationRequestError.InvalidData);
+    pub const ParseError = error{
+    AuthNotSupported
+    } || ProtocolError || Io.Reader.Error || ReadOptionalStringError;
+
+    pub fn parse(data: []const u8) ParseError!AuthenticationRequest {
+        if (data.len < 4) return ParseError.InvalidData;
 
         var reader = Io.Reader.fixed(data);
 
@@ -320,17 +324,17 @@ pub const AuthenticationRequest = union(enum) {
             5 => {
                 // 4           + 4 + 4
                 // payload_len + 5 + $salt
-                try assert(data.len == 8, AuthenticationRequestError.InvalidData);
+                if (data.len != 8) return ParseError.InvalidData;
                 const md5 = try reader.take(data.len - reader.seek);
 
-                try assert(@sizeOf(@TypeOf(code)) + md5.len == data.len, AuthenticationRequestError.InvalidMessageLength);
+                if (@sizeOf(@TypeOf(code)) + md5.len != data.len) return ParseError.InvalidMessageLength;
 
                 return .{ .md5 = md5 };
             },
             10 => {
                 var sasl = SASL{};
 
-                try assert(@sizeOf(@TypeOf(code)) - reader.seek == 0, AuthenticationRequestError.InvalidMessageLength);
+                if (@sizeOf(@TypeOf(code)) - reader.seek != 0) return ParseError.InvalidMessageLength;
 
                 while (try readOptionalString(&reader)) |auth_mechanism| {
                     if (std.ascii.eqlIgnoreCase(auth_mechanism, "SCRAM-SHA-256")) {
@@ -341,42 +345,46 @@ pub const AuthenticationRequest = union(enum) {
                 }
                 return .{ .sasl = sasl };
             },
-            else => return AuthenticationRequestError.AuthNotSupported,
+            else => return ParseError.AuthNotSupported,
         }
     }
 };
 
-pub const AuthenticationSASLFinalError = ProtocolError;
-
 pub const AuthenticationSASLFinal = struct {
-    pub fn parse(data: []const u8) ![]const u8 {
-        try assert(data.len > 4, ProtocolError.InvalidData);
+    pub const ParseError = error{
+    InvalidResponseCode
+    } || ProtocolError;
+
+    pub fn parse(data: []const u8) ParseError![]const u8 {
+        if (data.len <= 4) return ParseError.InvalidData;
 
         const code = std.mem.readInt(u32, data[0..4][0..4], .big);
 
-        try assert(code == 12, ProtocolError.InvalidResponseCode);
+        if (code != 12) return ParseError.InvalidResponseCode;
 
         const msg = data[4..];
 
-        try assert(@sizeOf(@TypeOf(code)) + msg.len == data.len, ProtocolError.InvalidMessageLength);
+        if (@sizeOf(@TypeOf(code)) + msg.len != data.len) return ParseError.InvalidMessageLength;
 
         return msg;
     }
 };
 
-pub const AuthenticationSASLContinueError = ProtocolError;
-
 pub const AuthenticationSASLContinue = struct {
-    pub fn parse(data: []const u8) AuthenticationSASLContinueError![]const u8 {
-        try assert(data.len > 4, AuthenticationSASLContinueError.InvalidData);
+    pub const ParseError = error{
+    InvalidResponseCode
+    } || ProtocolError;
+
+    pub fn parse(data: []const u8) ParseError![]const u8 {
+        if (data.len <= 4) return ParseError.InvalidData;
 
         const code = std.mem.readInt(u32, data[0..4][0..4], .big);
 
-        try assert(code == 11, AuthenticationSASLContinueError.InvalidResponseCode);
+        if (code != 11) return ParseError.InvalidResponseCode;
 
         const msg = data[4..];
 
-        try assert(@sizeOf(@TypeOf(code)) + msg.len == data.len, AuthenticationSASLContinueError.InvalidMessageLength);
+        if (@sizeOf(@TypeOf(code)) + msg.len != data.len) return ParseError.InvalidMessageLength;
 
         return msg;
     }
@@ -391,7 +399,7 @@ pub fn readOptionalString(reader: *Io.Reader) ReadOptionalStringError!?[]const u
         return null;
     };
 
-    try assert(value == null or value.?.len <= reader.end, ReadOptionalStringError.InvalidData);
+    if (value != null and value.?.len > reader.end) return ReadOptionalStringError.InvalidData;
 
     return value;
 }
@@ -404,7 +412,7 @@ test "StartupMessage: write" {
     defer mock_stream.deinit();
 
     const TestStartupMessage = StartupMessageT(t.Stream);
-    try TestStartupMessage.write(allocator, &mock_stream, .{ .username = "james", .database = "doe", .host = "localhost", .port = 5432, .application_name = "Ergo test", .startup_parameters = null });
+    try TestStartupMessage.write(allocator, &mock_stream, .{ .username = "james", .database = "doe", .application_name = "Ergo test", .startup_parameters = null });
 
     var reader = Io.Reader.fixed(mock_stream.toString());
     const startup_protocol_length = try reader.takeInt(u32, .big);
@@ -753,7 +761,7 @@ test "AuthenticationSASLFinal: parse" {
     {
         // wrong special sasl type
         try writer.writeAll("13425");
-        try testing.expectError(ProtocolError.InvalidResponseCode, AuthenticationSASLFinal.parse(buffer[0 .. writer.end]));
+        try testing.expectError(AuthenticationSASLFinal.ParseError.InvalidResponseCode, AuthenticationSASLFinal.parse(buffer[0 .. writer.end]));
     }
 
     writer.end = 0;

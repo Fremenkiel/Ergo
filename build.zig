@@ -60,13 +60,6 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // remove this
-    const types_module = b.createModule(.{
-        .root_source_file = b.path("src/types.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-
     const phantom = b.dependency("zpg_phantom", .{
         .target = target,
         .optimize = optimize,
@@ -78,7 +71,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "types", .module = types_module },
             .{ .name = "lz4", .module = trans_liblz4.mod },
         },
     });
@@ -89,7 +81,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/pg/root.zig"),
         .imports = &.{
             .{ .name = "ssl", .module = ssl_module },
-            .{ .name = "types", .module = types_module },
             .{ .name = "phantom", .module = phantom.module("phantom") },
         },
     });
@@ -113,14 +104,15 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = .debug,
+            .imports = &.{
+                .{ .name = "ssl", .module = ssl_module },
+                .{ .name = "pg", .module = pg_module},
+                .{ .name = "ch", .module = ch_module},
+                .{ .name = "phantom", .module = phantom.module("phantom")},
+            },
         }),
     });
 
-    exe.root_module.addImport("pg", pg_module);
-    exe.root_module.addImport("ch", ch_module);
-    exe.root_module.addImport("types", types_module);
-    exe.root_module.addImport("phantom", phantom.module("phantom"));
-    
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
@@ -183,7 +175,6 @@ pub fn build(b: *std.Build) void {
     debug_exe.root_module.addImport("pg", pg_module);
     // debug_exe.root_module.addImport("ch", ch_module);
     debug_exe.root_module.addImport("phantom", phantom.module("phantom"));
-    // debug_exe.root_module.addImport("types", types_module);
 
     b.installArtifact(debug_exe);
 
@@ -204,7 +195,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
     wal_logger.root_module.addImport("pg", pg_module);
-    wal_logger.root_module.addImport("types", types_module);
 
     const run_wal_logger = b.addRunArtifact(wal_logger);
     

@@ -91,8 +91,8 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
             };
         }
 
-        pub fn endStreaming(self: *@This()) !void {
-            return self.postgres_client.endFlow();
+        pub fn endStreaming(self: *@This(), wal: []const u8) !void {
+            return self.postgres_client.endFlow(wal);
         }
 
         pub fn stream(self: *@This(), shutdown_event: *Io.Event) !void {
@@ -143,7 +143,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
                 }
 
                 switch (self.postgres_client.server_status) {
-                    pg.packet.ServerPacket.XLogData => {
+                    pg.ServerPacket.XLogData => {
                         if (self.status != .CopyData) self.status = .CopyData;
                         
                         if (response) |*tx| {
@@ -183,10 +183,10 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
                         // }
 
                     },
-                    pg.packet.ServerPacket.Keepalive => {},
-                    pg.packet.ServerPacket.CopyDone => {},
-                    pg.packet.ServerPacket.CommandComplete => {},
-                    pg.packet.ServerPacket.ReadyForQuery => {
+                    pg.ServerPacket.Keepalive => {},
+                    pg.ServerPacket.CopyDone => {},
+                    pg.ServerPacket.CommandComplete => {},
+                    pg.ServerPacket.ReadyForQuery => {
                         self.status = .Idle;
                     },
                 }
