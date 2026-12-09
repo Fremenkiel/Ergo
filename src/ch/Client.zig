@@ -4,419 +4,372 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const mem = std.mem;
+const Allocator = mem.Allocator;
 
 const assert = std.debug.assert;
 
-const ch = @import("ch");
-const types = @import("types");
+const packet = @import("packet.zig");
+const protocol = @import("protocol.zig");
 
-const column_definition = [10]ch.bulk_insert.ColumnDef{
-    .{ .name = "event_time", .type_str = "DateTime64" },
-    .{ .name = "transaction_id", .type_str = "UInt64" },
-    .{ .name = "user_id", .type_str = "String" },
-    .{ .name = "table_name", .type_str = "LowCardinality(String)" },
-    .{ .name = "action", .type_str = "Enum8('INSERT' = 1, 'UPDATE' = 2, 'DELETE' = 3)" },
-    .{ .name = "primary_keys", .type_str = "Map(String, String)" },
-    .{ .name = "changed_columns", .type_str = "Array(String)" },
-    .{ .name = "old_values", .type_str = "Map(String, String)" },
-    .{ .name = "new_values", .type_str = "Map(String, String)" },
-    .{ .name = "ip_address", .type_str = "IPv4" },
+const Block = @import("Block.zig");
+const Error = @import("Error.zig");
+const Transaction = @import("Transaction.zig");
+const Reader = @import("Reader.zig");
+const Writer = @import("Writer.zig");
+
+pub const Client = @This();
+
+allocator: mem.Allocator,
+io: Io,
+
+config: Config,
+
+os_user: []const u8,
+
+stream: ?net.Stream,
+
+reader: Reader = undefined,
+writer: Writer = undefined,
+
+read_buf: [8192]u8 = undefined,
+write_buf: [4096]u8 = undefined,
+
+current_block: Block,
+server_info: ?protocol.ServerInfo,
+last_error: ?*Error,
+
+pub const Config = struct {
 };
 
-const InsertValues = struct {
-    allocator: mem.Allocator, 
-    primary_keys: std.StringHashMap([]const u8),
-    changed_columns: std.ArrayList(ch.bulk_insert.Value),
-    old_values: std.StringHashMap([]const u8),
-    new_values: std.StringHashMap([]const u8),
+pub fn init(allocator: Allocator, io: Io, config: Config, os_user: []const u8) Client {
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .config = config,
+        .stream = null,
+        .current_block = .init(allocator),
+        .server_info = null,
+        .last_error = null,
+        .os_user = os_user,
+    };
+}
 
-    pub fn init(allocator: mem.Allocator) !@This() {
-        return .{
-            .allocator = allocator,
-            .primary_keys = std.StringHashMap([]const u8).init(allocator),
-            .changed_columns = std.ArrayList(ch.bulk_insert.Value).empty,
-            .old_values = std.StringHashMap([]const u8).init(allocator),
-            .new_values = std.StringHashMap([]const u8).init(allocator),
-        };
+pub fn deinit(c: *Client) void {
+    c.current_block.deinit();
+    if (c.server_info) |*info| {
+        info.deinit(c.allocator);
+    }
+    if (c.last_error) |err| {
+        err.deinit();
+    }
+    if (c.stream) |stream| {
+        stream.close(c.io);
+    }
+}
+
+pub fn connect(c: *Client) !void {
+    const is_unix = c.config.host.len > 0 and c.config.host[0] == '/';
+
+    const stream = try blk: {
+        if (is_unix) {
+            if (comptime Io.net.has_unix_sockets == false or std.posix.AF == void) {
+                return error.UnixPathNotSupported;
+            }
+            const addr: Io.net.UnixAddress = try .init(c.config.host);
+            break :blk addr.connect(c.io);
+        }
+        const hostname: Io.net.HostName = try .init(c.config.host);
+        break :blk hostname.connect(c.io, c.config.port, .{ .mode = .stream });
+    };
+    errdefer stream.close(c.io);
+
+    c.stream = stream;
+
+    var reader = stream.reader(c.io, &c.read_buf);
+    c.reader = .init(&reader.interface);
+
+    var writer = stream.writer(c.io, &c.write_buf);
+    c.writer = .init(&writer.interface);
+
+    try protocol.ClientHello.write(c.writer.?, c.config);
+    c.server_info = try protocol.ServerInfo.read(c.allocator, c.reader.?);
+}
+
+pub fn disconnect(c: *Client) void {
+    if (c.stream) |stream| {
+        stream.close(c.io);
     }
 
-    pub fn deinit(self: *@This()) void {
-        self.primary_keys.deinit();
-        self.changed_columns.deinit(self.allocator);
+    c.stream = null;
 
-        self.old_values.clearAndFree();
-        self.old_values.deinit();
+    c.reader = undefined;
+    c.writer = undefined;
 
-        self.new_values.clearAndFree();
-        self.new_values.deinit();
+    c.read_buf = undefined;
+    c.write_buf = undefined;
+}
+
+fn ensureStream(c: *Client) !void {
+    if (c.stream == null) {
+        try c.connect();
+    }
+}
+
+pub fn readBlock(c: *Client) !void {
+    try c.ensureStream();
+
+    const revision = if (c.server_info) |info| info.revision else 0;
+
+    if (revision >= 50264) {
+        // table_name
+        _ = try c.reader.readString();
     }
 
-    pub fn clearRetainingCapacity(self: *@This()) void {
-        self.primary_keys.clearRetainingCapacity();
-        self.changed_columns.clearRetainingCapacity();
-        self.old_values.clearRetainingCapacity();
-        self.new_values.clearRetainingCapacity();
+    while (true) {
+        const field_num = try c.reader.readVarInt();
+        if (field_num == 0) break;
+        if (field_num == 1) {
+            _ = try c.reader.takeByte(); // is_overflows
+        } else if (field_num == 2) {
+            _ = try c.reader.takeInt(i32, .little); // bucket_num
+        }
     }
 
-    pub fn parseRow(self: *@This(), row: types.Row) !void {
-        try self.changed_columns.ensureUnusedCapacity(self.allocator, row.columns.items.len);
-        try self.old_values.ensureUnusedCapacity(@as(u32, @truncate(row.columns.items.len)));
-        try self.new_values.ensureUnusedCapacity(@as(u32, @truncate(row.columns.items.len)));
+    const num_columns = try c.reader.readVarInt();
+    const num_rows = try c.reader.readVarInt(); 
 
-        for (row.columns.items) |col| {
-            const column_name = col.column_name;
-            const old_value = col.old_value;
-            const new_value = col.new_value;
+    c.current_block.rows = num_rows;
+    for (0..num_columns) |_| {
+        const col_name = try c.reader.readString();
+        const col_type_str = try c.reader.readString();
 
-            if (col.is_key) {
-                if (old_value) |val| {
-                    try self.primary_keys.put(column_name, val);
-                } else if (new_value) |val| {
-                    try self.primary_keys.put(column_name, val);
+        try c.current_block.addColumn(col_name, col_type_str);
+    }
+}
+
+pub const StartInsertError = error{
+QueryFailed
+} || Allocator.Error || Reader.Error || Writer.Error || Error.InitWithStackError;
+
+pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!void {
+    try c.ensureStream();
+
+    // todo: this seems wrong (KSWA)
+    const address = try c.allocator.print("[::ffff:127.0.0.1]:{d}", .{ c.config.port });
+    defer c.allocator.free(address);
+
+    const timestamp = Io.Clock.real.now(c.io).toMicroseconds();
+    const query_id = try c.allocator.print("ergo_bulk_{d}", .{timestamp});
+    defer c.allocator.free(query_id);
+
+    try c.writer.writeVarInt(@intFromEnum(packet.ClientPacket.Query));
+    try c.writer.writeString(query_id);
+
+    try protocol.ClientInfo.write(
+    c.writer,
+    query_id,
+    c.config.username,
+    address,
+    timestamp,
+    c.os_user,
+    c.config.application_name
+    );
+
+    try c.writer.writeString(""); // Empty settings
+    try c.writer.writeString(""); // auth_hash
+
+    try c.writer.writeVarInt(2); // stage: Complete
+    try c.writer.writeVarInt(c.config.settings.compression_method); // compression enabled
+
+    try c.writer.writeString(query_str);
+
+    // Empty Data Block
+    try c.writer.writeVarInt(@intFromEnum(packet.ClientPacket.Data));
+    try c.writer.writeString(""); // Block name
+
+    try c.writer.writeVarInt(1); // field: is_overflows
+    try c.writer.writeInt(u8, 0, .little); // is_overflows
+    try c.writer.writeVarInt(2); // field: bucket_num
+    try c.writer.writeInt(i32, -1, .little); // bucket_num
+    try c.writer.writeVarInt(0); // END
+
+    try c.writer.writeVarInt(0); // columns = 0
+    try c.writer.writeVarInt(0); // rows = 0
+    try c.writer.flush();
+
+    while (true) {
+        const packet_type = try c.reader.readVarInt();
+        switch (@as(packet.ServerPacket, @enumFromInt(packet_type))) {
+            .Data => {
+                try c.readBlock();
+                return; // Schema received, ready for bulk push
+            },
+            .TableColumns => {
+                _ = try c.reader.readString();
+                _ = try c.reader.readString();
+            },
+            .Exception => {
+                const err_code = try c.reader.takeInt(u32, .little);
+                const name = try c.reader.readString();
+                _ = name;
+                const msg = try c.reader.readString();
+                const stack = try c.reader.readString();
+
+                _ = try c.reader.takeByte();
+
+                c.last_error = try Error.initWithStack(
+                c.allocator,
+                Error.Code.fromInt(err_code),
+                msg,
+                stack,
+                );
+
+                return StartInsertError.QueryFailed;
+            },
+            else => {}
+        }
+    }
+}
+
+pub fn processQueryResponse(self: *ChClient) !void {
+    try self.ensureStream();
+
+    while (true) {
+        const packet_type = try ch.protocol.readVarInt(self.reader.?);
+
+        switch (@as(ch.packet.ServerPacket, @enumFromInt(packet_type))) {
+            .Data => {
+                try self.readBlock();
+            },
+            .Progress => {
+                _ = try self.reader.?.takeInt(u64, .little); // rows
+                _ = try self.reader.?.takeInt(u64, .little); // bytes
+                _ = try self.reader.?.takeInt(u64, .little); // total_rows
+                _ = try self.reader.?.takeInt(u64, .little); // written_rows
+                _ = try self.reader.?.takeInt(u64, .little); // written_bytes
+                _ = try self.reader.?.takeInt(u64, .little); // elapsed_ns
+            },
+            .TableColumns => {
+                _ = try ch.protocol.readString(self.reader.?);
+                _ = try ch.protocol.readString(self.reader.?);
+            },
+            .Log => {
+                // table_name - always empty
+                const table_name = try ch.protocol.readString(self.reader.?);
+                assert(std.mem.eql(u8, "", table_name));
+
+                const num_columns = try ch.protocol.readVarInt(self.reader.?);
+                assert(num_columns == 8);
+
+                const num_rows = try ch.protocol.readVarInt(self.reader.?);
+
+                var i: u32 = 0;
+                while (i < num_rows) : (i += 1) {
+                    // event_time
+                    _ = try self.reader.?.takeInt(u32, .little);
+                    // event_time_microseconds
+                    _ = try self.reader.?.takeInt(u32, .little);
+                    // host_name
+                    _ = try ch.protocol.readString(self.reader.?);
+                    // query_id
+                    _ = try ch.protocol.readString(self.reader.?);
+                    // thread_id
+                    _ = try self.reader.?.takeInt(u64, .little);
+                    // priority
+                    _ = try self.reader.?.takeInt(i8, .little);
+                    // source
+                    _ = try ch.protocol.readString(self.reader.?);
+                    // text
+                    _ = try ch.protocol.readString(self.reader.?);
                 }
-            }
+            },
+            .EndOfStream => {
+                return;
+            },
+            .Exception => {
+                const err_code = try self.reader.?.takeInt(u32, .little);
+                _ = try ch.protocol.readString(self.reader.?);
+                const msg = try ch.protocol.readString(self.reader.?);
+                const stack = try ch.protocol.readString(self.reader.?);
 
-            if (!col.has_changes) continue;
+                _ = try self.reader.?.takeByte(); // has_nested
 
-            self.changed_columns.appendAssumeCapacity(.{ .String = column_name });
+                self.last_error = try ch.ch_error.Error.initWithStack(
+                self.allocator,
+                ch.ch_error.ErrorCode.fromInt(err_code),
+                msg,
+                stack,
+            );
 
-            if (old_value) |val| {
-                self.old_values.putAssumeCapacity(column_name, val);
-            }
-
-            if (new_value) |val| {
-                self.new_values.putAssumeCapacity(column_name, val);
-            }
+                return ch.ChError.QueryFailed;
+            },
+            else => {},
         }
     }
-};
+}
 
-pub const ChClient = struct {
-    allocator: mem.Allocator,
-    io: std.Io,
+pub fn writeLog(self: *@This(), transactions: []types.Transaction) !void {
+    var bulk: ch.BulkInsert = try .init(self.allocator, "entries", &column_definition, 1000);
+    defer bulk.deinit();
 
-    config: ch.ChConfig,
-    os_user: []const u8,
-
-    stream: ?net.Stream,
-    stream_reader: ?@TypeOf(@as(net.Stream, undefined).reader(@as(Io, undefined), @as(*[8192]u8, undefined))) = null,
-    stream_writer: ?@TypeOf(@as(net.Stream, undefined).writer(@as(Io, undefined), @as(*[4096]u8, undefined))) = null,
-
-    reader: ?*Io.Reader = null,
-    writer: ?*Io.Writer = null,
-
-    read_buf: [8192]u8 = undefined,
-    write_buf: [4096]u8 = undefined,
-
-    current_block: ch.block.Block,
-    server_info: ?ch.protocol.ServerInfo,
-    last_error: ?*ch.ch_error.Error,
-
-    pub fn init(allocator: mem.Allocator, io: std.Io, config: ch.ChConfig, os_user: []const u8) ChClient {
-        return .{
-            .allocator = allocator,
-            .io = io,
-            .config = config,
-            .stream = null,
-            .current_block = .init(allocator),
-            .server_info = null,
-            .last_error = null,
-            .os_user = os_user,
-        };
-    }
-
-    pub fn deinit(self: *ChClient) void {
-        self.current_block.deinit();
-        if (self.server_info) |*info| {
-            info.deinit(self.allocator);
+    self.startInsert("INSERT INTO entries FORMAT Native") catch |err| {
+        if (err == error.QueryFailed) {
+            std.debug.print("Error: Query failed, {s}\n", .{self.last_error.?.message});
         }
-        if (self.last_error) |err| {
-            err.deinit();
-        }
-        if (self.stream) |stream| {
-            stream.close(self.io);
+        return err;
+    };
+
+    var insert_values = try InsertValues.init(self.allocator);
+    defer insert_values.deinit();
+
+    for (transactions) |transaction| {
+        for (transaction.rows.items) |row| {
+            insert_values.clearRetainingCapacity();
+
+            try insert_values.parseRow(row);
+
+            try self.insertRow(&bulk, row.table_name, row.action, transaction.meta, insert_values);
         }
     }
 
-    pub fn connect(self: *ChClient) !void {
-        const is_unix = self.config.host.len > 0 and self.config.host[0] == '/';
+    // Flush any remaining rows
+    bulk.flush(self.io, self.stream.?) catch |err| {
+        std.debug.print("Error: Flush failed, {}\n", .{err});
+        self.processQueryResponse() catch {};
+        if (self.last_error) |e| {
+            std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
+        }
+        return err;
+    };
 
-        const stream = try blk: {
-            if (is_unix) {
-                if (comptime Io.net.has_unix_sockets == false or std.posix.AF == void) {
-                    return error.UnixPathNotSupported;
-                }
-                const addr: Io.net.UnixAddress = try .init(self.config.host);
-                break :blk addr.connect(self.io);
-            }
-            const hostname: Io.net.HostName = try .init(self.config.host);
-            break :blk hostname.connect(self.io, self.config.port, .{ .mode = .stream });
-        };
-        errdefer stream.close(self.io);
+    self.endOfStream() catch |err| {
+        std.debug.print("Error: Close failed, {}\n", .{err});
+        if (self.last_error) |e| {
+            std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
+        }
+        return err;
+    };
 
-        self.stream = stream;
-
-        self.stream_reader = self.stream.?.reader(self.io, &self.read_buf);
-        self.reader = &self.stream_reader.?.interface;
-
-        self.stream_writer = self.stream.?.writer(self.io, &self.write_buf);
-        self.writer = &self.stream_writer.?.interface;
-
-        try ch.protocol.ClientHello.write(self.writer.?, self.config);
-        self.server_info = try ch.protocol.ServerInfo.read(self.allocator, self.reader.?);
+    if (self.last_error) |err| {
+        std.debug.print("Error: Insert failed, {s}\n", .{err.message});
     }
+}
 
-    pub fn disconnect(self: *ChClient) void {
-        if (self.stream) |stream| {
-            stream.close(self.io);
-        }
-        self.stream = null;
-        self.reader = null;
-        self.writer = null;
-        
-        self.read_buf = undefined;
-        self.write_buf = undefined;
-    }
+pub fn insertRow(self: *@This(), bulk: *ch.BulkInsert, table_name: []const u8, action: i8, meta: types.TransactionMeta, insert_values: InsertValues) !void {
+    const values = [_]ch.bulk_insert.Value{
+        .{ .DateTime64 = meta.event_time.toMilliseconds() },
+        .{ .UInt64 = meta.transaction_id },
+        .{ .String = meta.user_id},
+        .{ .LowCardinality = table_name },
+        .{ .Enum8 = action },
+        .{ .Map = insert_values.primary_keys },
+        .{ .Array = insert_values.changed_columns.items },
+        .{ .Map = insert_values.old_values },
+        .{ .Map = insert_values.new_values },
+        .{ .IPv4 = meta.ip_address },
+    };
 
-    fn ensureStream(self: *@This()) !void {
-        if (self.reader != null and self.writer != null) return;
-
-        if (self.stream == null) {
-            try self.connect();
-        }
-
-        if (self.stream_reader == null) {
-            self.read_buf = undefined;
-            self.stream_reader = self.stream.?.reader(self.io, &self.read_buf);
-            
-            if (self.stream_reader) |*r| {
-                self.reader = &r.interface;
-            }
-        }
-
-        if (self.stream_writer == null) {
-            self.write_buf = undefined;
-            self.stream_writer = self.stream.?.writer(self.io, &self.write_buf);
-            
-            if (self.stream_writer) |*w| {
-                self.writer = &w.interface;
-            }
-        }
-    }
-
-    pub fn readBlock(self: *ChClient) !void {
-        try self.ensureStream();
-
-        const revision = if (self.server_info) |info| info.revision else 0;
-
-        if (revision >= 50264) {
-            // table_name
-            _ = try ch.protocol.readString(self.reader.?);
-        }
-
-        while (true) {
-            const field_num = try ch.protocol.readVarInt(self.reader.?);
-            if (field_num == 0) break;
-            if (field_num == 1) {
-                _ = try self.reader.?.takeByte(); // is_overflows
-            } else if (field_num == 2) {
-                _ = try self.reader.?.takeInt(i32, .little); // bucket_num
-            }
-        }
-
-        const num_columns = try ch.protocol.readVarInt(self.reader.?);
-        const num_rows = try ch.protocol.readVarInt(self.reader.?);
-
-        self.current_block.rows = num_rows;
-        for (0..num_columns) |_| {
-            const col_name = try ch.protocol.readString(self.reader.?);
-            const col_type_str = try ch.protocol.readString(self.reader.?);
-
-            try self.current_block.addColumn(col_name, col_type_str);
-        }
-    }
-
-    pub fn startInsert(self: *ChClient, query_str: []const u8) !void {
-        try self.ensureStream();
-
-        const address = try std.fmt.allocPrint(self.allocator, "[::ffff:127.0.0.1]:{d}", .{ self.config.port });
-        defer self.allocator.free(address);
-
-        const timestamp = std.Io.Clock.real.now(self.io).toMicroseconds();
-        const query_id = try std.fmt.allocPrint(self.allocator, "ergo_bulk_{d}", .{timestamp});
-        self.allocator.free(query_id);
-
-        try ch.packet.writeClientPacketHeader(self.writer.?, .Query);
-        try ch.protocol.writeString(self.writer.?, query_id);
-
-        try ch.protocol.ClientInfo.write(
-            self.writer.?,
-            query_id,
-            self.config.username,
-            address,
-            timestamp,
-            self.os_user,
-            self.config.application_name
-        );
-        try ch.protocol.writeString(self.writer.?, ""); // Empty settings
-        try ch.protocol.writeString(self.writer.?, ""); // auth_hash
-
-        try ch.protocol.writeVarInt(self.writer.?, 2); // stage: Complete
-        try ch.protocol.writeVarInt(self.writer.?, self.config.settings.compression_method); // compression enabled
-
-        try ch.protocol.writeString(self.writer.?, query_str);
-
-        // Empty Data Block
-        try ch.packet.writeClientPacketHeader(self.writer.?, .Data);
-        try ch.protocol.writeString(self.writer.?, ""); // Block name
-        
-        try ch.protocol.writeVarInt(self.writer.?, 1); // field: is_overflows
-        try self.writer.?.writeInt(u8, 0, .little); // is_overflows
-        try ch.protocol.writeVarInt(self.writer.?, 2); // field: bucket_num
-        try self.writer.?.writeInt(i32, -1, .little); // bucket_num
-        try ch.protocol.writeVarInt(self.writer.?, 0); // END
-        
-        try ch.protocol.writeVarInt(self.writer.?, 0); // columns = 0
-        try ch.protocol.writeVarInt(self.writer.?, 0); // rows = 0
-        try self.writer.?.flush();
-
-        while (true) {
-            const packet_type = try ch.protocol.readVarInt(self.reader.?);
-            switch (@as(ch.packet.ServerPacket, @enumFromInt(packet_type))) {
-                .Data => {
-                    try self.readBlock();
-                    return; // Schema received, ready for bulk push
-                },
-                .TableColumns => {
-                    _ = try ch.protocol.readString(self.reader.?);
-                    _ = try ch.protocol.readString(self.reader.?);
-                },
-                .Exception => {
-                    const err_code = try self.reader.?.takeInt(u32, .little);
-                    const name = try ch.protocol.readString(self.reader.?);
-                    _ = name;
-                    const msg = try ch.protocol.readString(self.reader.?);
-                    const stack = try ch.protocol.readString(self.reader.?);
-                    
-                    _ = try self.reader.?.takeByte();
-
-                    self.last_error = try ch.ch_error.Error.initWithStack(
-                        self.allocator,
-                        ch.ch_error.ErrorCode.fromInt(err_code),
-                        msg,
-                        stack,
-                    );
-
-                    return ch.ChError.QueryFailed;
-                },
-                else => {
-                }
-            }
-        }
-    }
-
-    pub fn processQueryResponse(self: *ChClient) !void {
-        try self.ensureStream();
-
-        while (true) {
-            const packet_type = try ch.protocol.readVarInt(self.reader.?);
-            
-            switch (@as(ch.packet.ServerPacket, @enumFromInt(packet_type))) {
-                .Data => {
-                    try self.readBlock();
-                },
-                .Progress => {
-                    _ = try self.reader.?.takeInt(u64, .little); // rows
-                    _ = try self.reader.?.takeInt(u64, .little); // bytes
-                    _ = try self.reader.?.takeInt(u64, .little); // total_rows
-                    _ = try self.reader.?.takeInt(u64, .little); // written_rows
-                    _ = try self.reader.?.takeInt(u64, .little); // written_bytes
-                    _ = try self.reader.?.takeInt(u64, .little); // elapsed_ns
-                },
-                .TableColumns => {
-                    _ = try ch.protocol.readString(self.reader.?);
-                    _ = try ch.protocol.readString(self.reader.?);
-                },
-                .Log => {
-                    // table_name - always empty
-                    const table_name = try ch.protocol.readString(self.reader.?);
-                    assert(std.mem.eql(u8, "", table_name));
-
-                    const num_columns = try ch.protocol.readVarInt(self.reader.?);
-                    assert(num_columns == 8);
-
-                    const num_rows = try ch.protocol.readVarInt(self.reader.?);
-
-                    var i: u32 = 0;
-                    while (i < num_rows) : (i += 1) {
-                        // event_time
-                        _ = try self.reader.?.takeInt(u32, .little);
-                        // event_time_microseconds
-                        _ = try self.reader.?.takeInt(u32, .little);
-                        // host_name
-                        _ = try ch.protocol.readString(self.reader.?);
-                        // query_id
-                        _ = try ch.protocol.readString(self.reader.?);
-                        // thread_id
-                        _ = try self.reader.?.takeInt(u64, .little);
-                        // priority
-                        _ = try self.reader.?.takeInt(i8, .little);
-                        // source
-                        _ = try ch.protocol.readString(self.reader.?);
-                        // text
-                        _ = try ch.protocol.readString(self.reader.?);
-                    }
-                },
-                .EndOfStream => {
-                    return;
-                },
-                .Exception => {
-                    const err_code = try self.reader.?.takeInt(u32, .little);
-                    _ = try ch.protocol.readString(self.reader.?);
-                    const msg = try ch.protocol.readString(self.reader.?);
-                    const stack = try ch.protocol.readString(self.reader.?);
-                    
-                    _ = try self.reader.?.takeByte(); // has_nested
-
-                    self.last_error = try ch.ch_error.Error.initWithStack(
-                        self.allocator,
-                        ch.ch_error.ErrorCode.fromInt(err_code),
-                        msg,
-                        stack,
-                    );
-
-                    return ch.ChError.QueryFailed;
-                },
-                else => {},
-            }
-        }
-    }
-
-    pub fn writeLog(self: *@This(), transactions: []types.Transaction) !void {
-        var bulk: ch.BulkInsert = try .init(self.allocator, "entries", &column_definition, 1000);
-        defer bulk.deinit();
-
-        self.startInsert("INSERT INTO entries FORMAT Native") catch |err| {
-            if (err == error.QueryFailed) {
-                std.debug.print("Error: Query failed, {s}\n", .{self.last_error.?.message});
-            }
-            return err;
-        };
-
-        var insert_values = try InsertValues.init(self.allocator);
-        defer insert_values.deinit();
-
-        for (transactions) |transaction| {
-            for (transaction.rows.items) |row| {
-                insert_values.clearRetainingCapacity();
-
-                try insert_values.parseRow(row);
-
-                try self.insertRow(&bulk, row.table_name, row.action, transaction.meta, insert_values);
-            }
-        }
-
-        // Flush any remaining rows
+    if (try bulk.addRow(&values)) {
         bulk.flush(self.io, self.stream.?) catch |err| {
             std.debug.print("Error: Flush failed, {}\n", .{err});
             self.processQueryResponse() catch {};
@@ -425,64 +378,26 @@ pub const ChClient = struct {
             }
             return err;
         };
-
-        self.endOfStream() catch |err| {
-            std.debug.print("Error: Close failed, {}\n", .{err});
-            if (self.last_error) |e| {
-                std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
-            }
-            return err;
-        };
-
-        if (self.last_error) |err| {
-            std.debug.print("Error: Insert failed, {s}\n", .{err.message});
-        }
     }
+}
 
-    pub fn insertRow(self: *@This(), bulk: *ch.BulkInsert, table_name: []const u8, action: i8, meta: types.TransactionMeta, insert_values: InsertValues) !void {
-        const values = [_]ch.bulk_insert.Value{
-            .{ .DateTime64 = meta.event_time.toMilliseconds() },
-            .{ .UInt64 = meta.transaction_id },
-            .{ .String = meta.user_id},
-            .{ .LowCardinality = table_name },
-            .{ .Enum8 = action },
-            .{ .Map = insert_values.primary_keys },
-            .{ .Array = insert_values.changed_columns.items },
-            .{ .Map = insert_values.old_values },
-            .{ .Map = insert_values.new_values },
-            .{ .IPv4 = meta.ip_address },
-        };
+pub fn endOfStream(self: *ChClient) !void {
+    try self.ensureStream();
 
-        if (try bulk.addRow(&values)) {
-            bulk.flush(self.io, self.stream.?) catch |err| {
-                std.debug.print("Error: Flush failed, {}\n", .{err});
-                self.processQueryResponse() catch {};
-                if (self.last_error) |e| {
-                    std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
-                }
-                return err;
-            };
-        }
-    }
+    try ch.packet.writeClientPacketHeader(self.writer.?, .Data);
+    try ch.protocol.writeString(self.writer.?, ""); // block name
+    try ch.protocol.writeVarInt(self.writer.?, 1); // is_overflows
+    try self.writer.?.writeInt(u8, 0, .little);
+    try ch.protocol.writeVarInt(self.writer.?, 2); // bucket_num
+    try self.writer.?.writeInt(i32, -1, .little);
+    try ch.protocol.writeVarInt(self.writer.?, 0); // end block info
 
-    pub fn endOfStream(self: *ChClient) !void {
-        try self.ensureStream();
+    try ch.protocol.writeVarInt(self.writer.?, 0); // num_columns = 0
+    try ch.protocol.writeVarInt(self.writer.?, 0); // num_rows = 0
+    try self.writer.?.flush();
 
-        try ch.packet.writeClientPacketHeader(self.writer.?, .Data);
-        try ch.protocol.writeString(self.writer.?, ""); // block name
-        try ch.protocol.writeVarInt(self.writer.?, 1); // is_overflows
-        try self.writer.?.writeInt(u8, 0, .little);
-        try ch.protocol.writeVarInt(self.writer.?, 2); // bucket_num
-        try self.writer.?.writeInt(i32, -1, .little);
-        try ch.protocol.writeVarInt(self.writer.?, 0); // end block info
-
-        try ch.protocol.writeVarInt(self.writer.?, 0); // num_columns = 0
-        try ch.protocol.writeVarInt(self.writer.?, 0); // num_rows = 0
-        try self.writer.?.flush();
-
-        try self.processQueryResponse();
-    }
-};
+    try self.processQueryResponse();
+}
 
 // Tests
 fn setupMockClient(allocator: std.mem.Allocator, io: std.Io) !ChClient {

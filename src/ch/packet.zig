@@ -1,7 +1,3 @@
-const std = @import("std");
-
-const protocol = @import("protocol.zig");
-
 pub const ServerPacket = enum(u64) {
     Hello = 0,
     Data = 1,
@@ -39,6 +35,3 @@ pub const ClientPacket = enum(u64) {
     QueryPlan = 13,
 };
 
-pub fn writeClientPacketHeader(writer: *std.Io.Writer, packet_type: ClientPacket) !void {
-    try protocol.writeVarInt(writer, @intFromEnum(packet_type));
-}
