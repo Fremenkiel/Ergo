@@ -1,10 +1,12 @@
-const std = @import("std");
 const builtin = @import("builtin");
 
+const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const StringHashMap = std.StringHashMap;
+const ArrayList = std.ArrayList;
 
 const assert = std.debug.assert;
 
@@ -12,9 +14,12 @@ const packet = @import("packet.zig");
 const protocol = @import("protocol.zig");
 
 const Block = @import("Block.zig");
+const Column = @import("Column.zig");
+const BulkInsert = @import("BulkInsert.zig");
 const Error = @import("Error.zig");
-const Transaction = @import("Transaction.zig");
+const Transaction = @import("../Transaction.zig");
 const Reader = @import("Reader.zig");
+const Value = @import("InsertValue.zig").Value;
 const Writer = @import("Writer.zig");
 
 pub const Client = @This();
@@ -34,7 +39,7 @@ writer: Writer = undefined,
 read_buf: [8192]u8 = undefined,
 write_buf: [4096]u8 = undefined,
 
-current_block: Block,
+bulk_insert: BulkInsert,
 server_info: ?protocol.ServerInfo,
 last_error: ?*Error,
 
@@ -47,7 +52,7 @@ pub fn init(allocator: Allocator, io: Io, config: Config, os_user: []const u8) C
         .io = io,
         .config = config,
         .stream = null,
-        .current_block = .init(allocator),
+        .bulk_insert = .init(allocator),
         .server_info = null,
         .last_error = null,
         .os_user = os_user,
@@ -56,15 +61,20 @@ pub fn init(allocator: Allocator, io: Io, config: Config, os_user: []const u8) C
 
 pub fn deinit(c: *Client) void {
     c.current_block.deinit();
+
     if (c.server_info) |*info| {
         info.deinit(c.allocator);
     }
+
     if (c.last_error) |err| {
         err.deinit();
     }
+
     if (c.stream) |stream| {
         stream.close(c.io);
     }
+
+    c.bulk_insert.deinit();
 }
 
 pub fn connect(c: *Client) !void {
@@ -115,8 +125,11 @@ fn ensureStream(c: *Client) !void {
     }
 }
 
-pub fn readBlock(c: *Client) !void {
+// todo: change to take (KSWA)
+pub fn readBlock(c: *Client) !Block {
     try c.ensureStream();
+
+    var block: Block = .init(c.allocator);
 
     const revision = if (c.server_info) |info| info.revision else 0;
 
@@ -138,20 +151,22 @@ pub fn readBlock(c: *Client) !void {
     const num_columns = try c.reader.readVarInt();
     const num_rows = try c.reader.readVarInt(); 
 
-    c.current_block.rows = num_rows;
+    block.rows = num_rows;
     for (0..num_columns) |_| {
         const col_name = try c.reader.readString();
         const col_type_str = try c.reader.readString();
 
-        try c.current_block.addColumn(col_name, col_type_str);
+        try block.addColumn(col_name, col_type_str);
     }
+
+    return block;
 }
 
 pub const StartInsertError = error{
 QueryFailed
 } || Allocator.Error || Reader.Error || Writer.Error || Error.InitWithStackError;
 
-pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!void {
+pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!?Block {
     try c.ensureStream();
 
     // todo: this seems wrong (KSWA)
@@ -201,8 +216,7 @@ pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!void {
         const packet_type = try c.reader.readVarInt();
         switch (@as(packet.ServerPacket, @enumFromInt(packet_type))) {
             .Data => {
-                try c.readBlock();
-                return; // Schema received, ready for bulk push
+                return try c.readBlock();
             },
             .TableColumns => {
                 _ = try c.reader.readString();
@@ -229,178 +243,209 @@ pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!void {
             else => {}
         }
     }
+
+    return null;
 }
 
-pub fn processQueryResponse(self: *ChClient) !void {
-    try self.ensureStream();
+pub const ProcessQueryResponseError = error{
+QueryFailed
+} || Reader.Error;
+
+pub fn processQueryResponse(c: *Client) ProcessQueryResponseError!void {
+    try c.ensureStream();
 
     while (true) {
-        const packet_type = try ch.protocol.readVarInt(self.reader.?);
+        const packet_type = try c.reader.readVarInt();
 
-        switch (@as(ch.packet.ServerPacket, @enumFromInt(packet_type))) {
+        switch (@as(packet.ServerPacket, @enumFromInt(packet_type))) {
             .Data => {
-                try self.readBlock();
+                try c.readBlock();
             },
             .Progress => {
-                _ = try self.reader.?.takeInt(u64, .little); // rows
-                _ = try self.reader.?.takeInt(u64, .little); // bytes
-                _ = try self.reader.?.takeInt(u64, .little); // total_rows
-                _ = try self.reader.?.takeInt(u64, .little); // written_rows
-                _ = try self.reader.?.takeInt(u64, .little); // written_bytes
-                _ = try self.reader.?.takeInt(u64, .little); // elapsed_ns
+                _ = try c.reader.takeInt(u64, .little); // rows
+                _ = try c.reader.takeInt(u64, .little); // bytes
+                _ = try c.reader.takeInt(u64, .little); // total_rows
+                _ = try c.reader.takeInt(u64, .little); // written_rows
+                _ = try c.reader.takeInt(u64, .little); // written_bytes
+                _ = try c.reader.takeInt(u64, .little); // elapsed_ns
             },
             .TableColumns => {
-                _ = try ch.protocol.readString(self.reader.?);
-                _ = try ch.protocol.readString(self.reader.?);
+                _ = try c.reader.readString();
+                _ = try c.reader.readString();
             },
             .Log => {
                 // table_name - always empty
-                const table_name = try ch.protocol.readString(self.reader.?);
+                const table_name = try c.reader.readString();
                 assert(std.mem.eql(u8, "", table_name));
 
-                const num_columns = try ch.protocol.readVarInt(self.reader.?);
+                const num_columns = try c.reader.readVarInt();
                 assert(num_columns == 8);
 
-                const num_rows = try ch.protocol.readVarInt(self.reader.?);
+                const num_rows = try c.reader.readVarInt();
 
                 var i: u32 = 0;
                 while (i < num_rows) : (i += 1) {
                     // event_time
-                    _ = try self.reader.?.takeInt(u32, .little);
+                    _ = try c.reader.takeInt(u32, .little);
                     // event_time_microseconds
-                    _ = try self.reader.?.takeInt(u32, .little);
+                    _ = try c.reader.takeInt(u32, .little);
                     // host_name
-                    _ = try ch.protocol.readString(self.reader.?);
+                    _ = try c.reader.readString();
                     // query_id
-                    _ = try ch.protocol.readString(self.reader.?);
+                    _ = try c.reader.readString();
                     // thread_id
-                    _ = try self.reader.?.takeInt(u64, .little);
+                    _ = try c.reader.takeInt(u64, .little);
                     // priority
-                    _ = try self.reader.?.takeInt(i8, .little);
+                    _ = try c.reader.takeInt(i8, .little);
                     // source
-                    _ = try ch.protocol.readString(self.reader.?);
+                    _ = try c.reader.readString();
                     // text
-                    _ = try ch.protocol.readString(self.reader.?);
+                    _ = try c.reader.readString();
                 }
             },
             .EndOfStream => {
                 return;
             },
             .Exception => {
-                const err_code = try self.reader.?.takeInt(u32, .little);
-                _ = try ch.protocol.readString(self.reader.?);
-                const msg = try ch.protocol.readString(self.reader.?);
-                const stack = try ch.protocol.readString(self.reader.?);
+                const err_code = try c.reader.takeInt(u32, .little);
+                _ = try c.reader.readString();
+                const msg = try c.reader.readString();
+                const stack = try c.reader.readString();
 
-                _ = try self.reader.?.takeByte(); // has_nested
+                _ = try c.reader.takeByte(); // has_nested
 
-                self.last_error = try ch.ch_error.Error.initWithStack(
-                self.allocator,
-                ch.ch_error.ErrorCode.fromInt(err_code),
+                c.last_error = try Error.initWithStack(
+                c.allocator,
+                Error.Code.fromInt(err_code),
                 msg,
                 stack,
             );
 
-                return ch.ChError.QueryFailed;
+                return ProcessQueryResponseError.QueryFailed;
             },
             else => {},
         }
     }
 }
 
-pub fn writeLog(self: *@This(), transactions: []types.Transaction) !void {
-    var bulk: ch.BulkInsert = try .init(self.allocator, "entries", &column_definition, 1000);
-    defer bulk.deinit();
+pub fn writeLog(c: *Client, transactions: []Transaction) !void {
+    defer c.bulk_insert.reset();
 
-    self.startInsert("INSERT INTO entries FORMAT Native") catch |err| {
+    c.startInsert("INSERT INTO entries FORMAT Native") catch |err| {
         if (err == error.QueryFailed) {
-            std.debug.print("Error: Query failed, {s}\n", .{self.last_error.?.message});
+            std.debug.print("Error: Query failed, {s}\n", .{c.last_error.?.message});
         }
         return err;
     };
 
-    var insert_values = try InsertValues.init(self.allocator);
-    defer insert_values.deinit();
-
     for (transactions) |transaction| {
         for (transaction.rows.items) |row| {
-            insert_values.clearRetainingCapacity();
-
-            try insert_values.parseRow(row);
-
-            try self.insertRow(&bulk, row.table_name, row.action, transaction.meta, insert_values);
+            try c.insertRow(row, transaction.meta);
         }
     }
 
     // Flush any remaining rows
-    bulk.flush(self.io, self.stream.?) catch |err| {
-        std.debug.print("Error: Flush failed, {}\n", .{err});
-        self.processQueryResponse() catch {};
-        if (self.last_error) |e| {
-            std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
-        }
-        return err;
-    };
+    try c.flush();
 
-    self.endOfStream() catch |err| {
-        std.debug.print("Error: Close failed, {}\n", .{err});
-        if (self.last_error) |e| {
-            std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
-        }
-        return err;
-    };
-
-    if (self.last_error) |err| {
+    if (c.last_error) |err| {
         std.debug.print("Error: Insert failed, {s}\n", .{err.message});
     }
 }
 
-pub fn insertRow(self: *@This(), bulk: *ch.BulkInsert, table_name: []const u8, action: i8, meta: types.TransactionMeta, insert_values: InsertValues) !void {
-    const values = [_]ch.bulk_insert.Value{
+pub fn insertRow(c: *Client, row: Transaction.Row, meta: Transaction.Meta) !void {
+    var primary_keys: StringHashMap([]const u8) = .init(c.allocator);
+    defer primary_keys.deinit();
+
+    var changed_columns: ArrayList(Value) = .empty;
+    try changed_columns.ensureUnusedCapacity(c.allocator, row.columns.items.len);
+    defer changed_columns.deinit(c.allocator);
+
+    var old_values: StringHashMap([]const u8) = .init(c.allocator);
+    try old_values.ensureUnusedCapacity(@as(u32, @truncate(row.columns.items.len)));
+    defer old_values.deinit();
+
+    var new_values: StringHashMap([]const u8) = .init(c.allocator);
+    try new_values.ensureUnusedCapacity(@as(u32, @truncate(row.columns.items.len)));
+    defer new_values.deinit();
+
+    for (row.columns.items) |col| {
+        const column_name = col.column_name;
+        const old_value = col.old_value;
+        const new_value = col.new_value;
+
+        if (col.is_key) {
+            if (old_value) |val| {
+                try primary_keys.put(column_name, val);
+            } else if (new_value) |val| {
+                try primary_keys.put(column_name, val);
+            }
+        }
+
+        if (!col.has_changes) continue;
+
+        changed_columns.appendAssumeCapacity(.{ .String = column_name });
+
+        if (old_value) |val| {
+            old_values.putAssumeCapacity(column_name, val);
+        }
+
+        if (new_value) |val| {
+            new_values.putAssumeCapacity(column_name, val);
+        }
+    }
+
+    const value = [10]Value{
         .{ .DateTime64 = meta.event_time.toMilliseconds() },
         .{ .UInt64 = meta.transaction_id },
         .{ .String = meta.user_id},
-        .{ .LowCardinality = table_name },
-        .{ .Enum8 = action },
-        .{ .Map = insert_values.primary_keys },
-        .{ .Array = insert_values.changed_columns.items },
-        .{ .Map = insert_values.old_values },
-        .{ .Map = insert_values.new_values },
+        .{ .LowCardinality = row.table_name },
+        .{ .Enum8 = row.action },
+        .{ .Map = primary_keys },
+        .{ .Array = changed_columns.items },
+        .{ .Map = old_values },
+        .{ .Map = new_values },
         .{ .IPv4 = meta.ip_address },
     };
 
-    if (try bulk.addRow(&values)) {
-        bulk.flush(self.io, self.stream.?) catch |err| {
-            std.debug.print("Error: Flush failed, {}\n", .{err});
-            self.processQueryResponse() catch {};
-            if (self.last_error) |e| {
-                std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
-            }
-            return err;
-        };
-    }
+    if (try c.bulk_insert.addRow(&value)) try c.flush();
 }
 
-pub fn endOfStream(self: *ChClient) !void {
-    try self.ensureStream();
+pub const FlushError = BulkInsert.FlushError;
 
-    try ch.packet.writeClientPacketHeader(self.writer.?, .Data);
-    try ch.protocol.writeString(self.writer.?, ""); // block name
-    try ch.protocol.writeVarInt(self.writer.?, 1); // is_overflows
-    try self.writer.?.writeInt(u8, 0, .little);
-    try ch.protocol.writeVarInt(self.writer.?, 2); // bucket_num
-    try self.writer.?.writeInt(i32, -1, .little);
-    try ch.protocol.writeVarInt(self.writer.?, 0); // end block info
+pub fn flush(c: *Client) FlushError!void {
+    c.bulk_insert.flush() catch |err| {
+        std.debug.print("Error: Flush failed, {}\n", .{err});
 
-    try ch.protocol.writeVarInt(self.writer.?, 0); // num_columns = 0
-    try ch.protocol.writeVarInt(self.writer.?, 0); // num_rows = 0
-    try self.writer.?.flush();
+        c.processQueryResponse() catch {};
 
-    try self.processQueryResponse();
+        if (c.last_error) |e| {
+            std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
+        }
+
+        return err;
+    };
+}
+
+pub fn endOfStream(c: *Client) !void {
+    try c.ensureStream();
+
+    try c.writer.writeVarInt(@intFromEnum(packet.ClientPacket.Data));
+    try c.writer.writeString(""); // block name
+    try c.writer.writeVarInt(1); // is_overflows
+    try c.writer.writeInt(u8, 0, .little);
+    try c.writer.writeVarInt(2); // bucket_num
+    try c.writer.writeInt(i32, -1, .little);
+    try c.writer.writeVarInt(0); // end block info
+
+    try c.writer.writeVarInt(0); // num_columns = 0
+    try c.writer.writeVarInt(0); // num_rows = 0
+    try c.writer.flush();
+
+    try c.processQueryResponse();
 }
 
 // Tests
-fn setupMockClient(allocator: std.mem.Allocator, io: std.Io) !ChClient {
+fn setupMockClient(allocator: std.mem.Allocator, io: std.Io) !Client {
     return .{
         .allocator = allocator,
         .io = io,
@@ -416,14 +461,13 @@ fn setupMockClient(allocator: std.mem.Allocator, io: std.Io) !ChClient {
         .stream_writer = null,
         .reader = null,
         .writer = null,
-        .current_block = .init(allocator),
         .server_info = null,
         .last_error = null,
         .os_user = "kswa",
     };
 }
 
-fn setupFixedReaderWriterMockClient(allocator: std.mem.Allocator, io: std.Io) !ChClient {
+fn setupFixedReaderWriterMockClient(allocator: std.mem.Allocator, io: std.Io) !Client {
     var client = try setupMockClient(allocator, io);
 
     const buffer = try allocator.alloc(u8, 4096);
@@ -437,7 +481,7 @@ fn setupFixedReaderWriterMockClient(allocator: std.mem.Allocator, io: std.Io) !C
     return client;
 }
 
-fn teardownFixedReaderWriterMockClient(allocator: std.mem.Allocator, client: *ChClient) void {
+fn teardownFixedReaderWriterMockClient(allocator: std.mem.Allocator, client: *Client) void {
     if (client.writer) |w| {
         allocator.free(w.buffer);
         allocator.destroy(w);
@@ -448,42 +492,39 @@ fn teardownFixedReaderWriterMockClient(allocator: std.mem.Allocator, client: *Ch
     client.deinit();
 }
 
-fn writeMockDataBlock(client: *ChClient) !void {
-    try ch.protocol.writeVarInt(client.writer.?, 1);
-    try client.writer.?.writeByte(0); // is_overflows
+fn writeMockDataBlock(c: *Client) !void {
+    try c.writer.writeVarInt(1);
+    try c.writer.writeByte(0); // is_overflows
 
-    try ch.protocol.writeVarInt(client.writer.?, 2);
-    try client.writer.?.writeInt(i32, 0, .little); // bucket_num
+    try c.writer.writeVarInt(2);
+    try c.writer.writeInt(i32, 0, .little); // bucket_num
 
-    try ch.protocol.writeVarInt(client.writer.?, 0);
+    try c.writer.writeVarInt(0);
 
     const num_columns = 10;
     const num_rows = 26;
 
-    try ch.protocol.writeVarInt(client.writer.?, num_columns);
-    try ch.protocol.writeVarInt(client.writer.?, num_rows);
+    try c.writer.writeVarInt(num_columns);
+    try c.writer.writeVarInt(num_rows);
 
-    try ch.protocol.writeString(client.writer.?, column_definition[0].name);
-    try ch.protocol.writeString(client.writer.?, column_definition[0].type_str);
-    try ch.protocol.writeString(client.writer.?, column_definition[1].name);
-    try ch.protocol.writeString(client.writer.?, column_definition[1].type_str);
-    try ch.protocol.writeString(client.writer.?, column_definition[2].name);
-    try ch.protocol.writeString(client.writer.?, column_definition[2].type_str);
-    try ch.protocol.writeString(client.writer.?, column_definition[3].name);
-    try ch.protocol.writeString(client.writer.?, column_definition[3].type_str);
-    try ch.protocol.writeString(client.writer.?, column_definition[4].name);
-    try ch.protocol.writeString(client.writer.?, column_definition[4].type_str);
-    try ch.protocol.writeString(client.writer.?, column_definition[5].name);
-    try ch.protocol.writeString(client.writer.?, column_definition[5].type_str);
-    try ch.protocol.writeString(client.writer.?, column_definition[6].name);
-    try ch.protocol.writeString(client.writer.?, column_definition[6].type_str);
-    try ch.protocol.writeString(client.writer.?, column_definition[7].name);
-    try ch.protocol.writeString(client.writer.?, column_definition[7].type_str);
-    try ch.protocol.writeString(client.writer.?, column_definition[8].name);
-    try ch.protocol.writeString(client.writer.?, column_definition[8].type_str);
-    try ch.protocol.writeString(client.writer.?, column_definition[9].name);
-    try ch.protocol.writeString(client.writer.?, column_definition[9].type_str);
+    try writeColumnDefinition(c.writer, "event_time", "DateTime64");
+    try writeColumnDefinition(c.writer, "transaction_id", "UInt64");
+    try writeColumnDefinition(c.writer, "user_id", "String");
+    try writeColumnDefinition(c.writer, "table_name", "LowCardinality(String)");
+    try writeColumnDefinition(c.writer, "action", "Enum8('INSERT' = 1, 'UPDATE' = 2, 'DELETE' = 3)");
+    try writeColumnDefinition(c.writer, "primary_keys", "Map(String, String)");
+    try writeColumnDefinition(c.writer, "changed_columns", "Array(String)");
+    try writeColumnDefinition(c.writer, "old_values", "Map(String, String)");
+    try writeColumnDefinition(c.writer, "new_values", "Map(String, String)");
+    try writeColumnDefinition(c.writer, "ip_address", "IPv4");
 }
+
+fn writeColumnDefinition(writer: Writer, name: []const u8, type_str: []const u8) Writer.Error!void {
+    try writer.writeString(name);
+    try writer.writeString(type_str);
+}
+
+const testing = std.testing;
 
 test "ensureStream recover lost connect" {
     const allocator = std.testing.allocator;
@@ -515,7 +556,7 @@ test "startInsert ensure correct query info" {
     const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
     defer allocator.free(os_user);
 
-    var client = ChClient.init(allocator, io, .{
+    var client = Client.init(allocator, io, .{
         .host = "localhost",
         .port = 9000,
         .username = "default",
@@ -528,9 +569,9 @@ test "startInsert ensure correct query info" {
     try client.connect();
     defer client.disconnect();
 
-    try client.startInsert("INSERT INTO entries FORMAT Native");
+    const block = try client.startInsert("INSERT INTO entries FORMAT Native");
 
-    try std.testing.expectEqual(10, client.current_block.columns.len);
+    try std.testing.expectEqual(10, block.?.columns.len);
 }
 
 test "readBlock ensure correct read | non-null current_block" {
@@ -542,32 +583,28 @@ test "readBlock ensure correct read | non-null current_block" {
 
     try writeMockDataBlock(&client);
 
-    try client.readBlock();
+    const block = try client.readBlock();
 
-    try std.testing.expectEqual(10, client.current_block.columns.len);
-    try std.testing.expectEqual(26, client.current_block.rows);
-    try std.testing.expectEqual(client.writer.?.end, client.reader.?.seek);
+    try testing.expect(block != null);
+    try testing.expectEqual(10, block.columns.len);
+    try testing.expectEqual(26, block.rows);
+    try testing.expectEqual(client.writer.?.end, client.reader.?.seek);
 
-    try std.testing.expectEqualStrings(column_definition[0].name, client.current_block.columns[0].name);
-    try std.testing.expectEqualStrings(column_definition[0].type_str, client.current_block.columns[0].type_name);
-    try std.testing.expectEqualStrings(column_definition[1].name, client.current_block.columns[1].name);
-    try std.testing.expectEqualStrings(column_definition[1].type_str, client.current_block.columns[1].type_name);
-    try std.testing.expectEqualStrings(column_definition[2].name, client.current_block.columns[2].name);
-    try std.testing.expectEqualStrings(column_definition[2].type_str, client.current_block.columns[2].type_name);
-    try std.testing.expectEqualStrings(column_definition[3].name, client.current_block.columns[3].name);
-    try std.testing.expectEqualStrings(column_definition[3].type_str, client.current_block.columns[3].type_name);
-    try std.testing.expectEqualStrings(column_definition[4].name, client.current_block.columns[4].name);
-    try std.testing.expectEqualStrings(column_definition[4].type_str, client.current_block.columns[4].type_name);
-    try std.testing.expectEqualStrings(column_definition[5].name, client.current_block.columns[5].name);
-    try std.testing.expectEqualStrings(column_definition[5].type_str, client.current_block.columns[5].type_name);
-    try std.testing.expectEqualStrings(column_definition[6].name, client.current_block.columns[6].name);
-    try std.testing.expectEqualStrings(column_definition[6].type_str, client.current_block.columns[6].type_name);
-    try std.testing.expectEqualStrings(column_definition[7].name, client.current_block.columns[7].name);
-    try std.testing.expectEqualStrings(column_definition[7].type_str, client.current_block.columns[7].type_name);
-    try std.testing.expectEqualStrings(column_definition[8].name, client.current_block.columns[8].name);
-    try std.testing.expectEqualStrings(column_definition[8].type_str, client.current_block.columns[8].type_name);
-    try std.testing.expectEqualStrings(column_definition[9].name, client.current_block.columns[9].name);
-    try std.testing.expectEqualStrings(column_definition[9].type_str, client.current_block.columns[9].type_name);
+    try expectEqualColumnDefinition("event_time", "DateTime64", block.columns[0]);
+    try expectEqualColumnDefinition("transaction_id", "UInt64", block.columns[1]);
+    try expectEqualColumnDefinition("user_id", "String", block.columns[2]);
+    try expectEqualColumnDefinition("table_name", "LowCardinality(String)", block.columns[3]);
+    try expectEqualColumnDefinition("action", "Enum8('INSERT' = 1, 'UPDATE' = 2, 'DELETE' = 3)", block.columns[4]);
+    try expectEqualColumnDefinition("primary_keys", "Map(String, String)", block.columns[5]);
+    try expectEqualColumnDefinition("changed_columns", "Array(String)", block.columns[6]);
+    try expectEqualColumnDefinition("old_values", "Map(String, String)", block.columns[7]);
+    try expectEqualColumnDefinition("new_values", "Map(String, String)", block.columns[8]);
+    try expectEqualColumnDefinition("ip_address", "IPv4", block.columns[9]);
+}
+
+fn expectEqualColumnDefinition(name: []const u8, type_str: []const u8, column: Column) !void {
+    try testing.expectEqualStrings(name, column.name);
+    try testing.expectEqualStrings(type_str, column.type_name);
 }
 
 test "processQueryResponse ensure correct read | Data" {
@@ -577,11 +614,11 @@ test "processQueryResponse ensure correct read | Data" {
     var client = try setupFixedReaderWriterMockClient(allocator, io);
     defer teardownFixedReaderWriterMockClient(allocator, &client);
 
-    try ch.protocol.writeVarInt(client.writer.?, @intFromEnum(ch.packet.ServerPacket.Data));
+    try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.Data));
 
     try writeMockDataBlock(&client);
 
-    try ch.protocol.writeVarInt(client.writer.?, @intFromEnum(ch.packet.ServerPacket.EndOfStream));
+    try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.EndOfStream));
 
     try client.processQueryResponse();
 
@@ -597,15 +634,15 @@ test "processQueryResponse ensure correct read | Progress" {
     var client = try setupFixedReaderWriterMockClient(allocator, io);
     defer teardownFixedReaderWriterMockClient(allocator, &client);
 
-    try ch.protocol.writeVarInt(client.writer.?, @intFromEnum(ch.packet.ServerPacket.Progress));
-    try client.writer.?.writeInt(u64, 32, .little);
-    try client.writer.?.writeInt(u64, 512, .little);
-    try client.writer.?.writeInt(u64, 128, .little);
-    try client.writer.?.writeInt(u64, 64, .little);
-    try client.writer.?.writeInt(u64, 256, .little);
-    try client.writer.?.writeInt(u64, 4096, .little);
+    try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.Progress));
+    try client.writer.writeInt(u64, 32, .little);
+    try client.writer.writeInt(u64, 512, .little);
+    try client.writer.writeInt(u64, 128, .little);
+    try client.writer.writeInt(u64, 64, .little);
+    try client.writer.writeInt(u64, 256, .little);
+    try client.writer.writeInt(u64, 4096, .little);
 
-    try ch.protocol.writeVarInt(client.writer.?, @intFromEnum(ch.packet.ServerPacket.EndOfStream));
+    try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.EndOfStream));
 
     try client.processQueryResponse();
 
@@ -620,11 +657,11 @@ test "processQueryResponse ensure correct read | TableColumns" {
     var client = try setupFixedReaderWriterMockClient(allocator, io);
     defer teardownFixedReaderWriterMockClient(allocator, &client);
 
-    try ch.protocol.writeVarInt(client.writer.?, @intFromEnum(ch.packet.ServerPacket.TableColumns));
-    try ch.protocol.writeString(client.writer.?, "Table name");
-    try ch.protocol.writeString(client.writer.?, "Table desc");
+    try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.TableColumns));
+    try client.writer.writeString("Table name");
+    try client.writer.writeString("Table desc");
 
-    try ch.protocol.writeVarInt(client.writer.?, @intFromEnum(ch.packet.ServerPacket.EndOfStream));
+    try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.EndOfStream));
 
     try client.processQueryResponse();
 
@@ -639,7 +676,7 @@ test "processQueryResponse ensure correct read | EndOfStream" {
     var client = try setupFixedReaderWriterMockClient(allocator, io);
     defer teardownFixedReaderWriterMockClient(allocator, &client);
 
-    try ch.protocol.writeVarInt(client.writer.?, @intFromEnum(ch.packet.ServerPacket.EndOfStream));
+    try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.EndOfStream));
 
     try client.processQueryResponse();
 
@@ -654,19 +691,19 @@ test "processQueryResponse ensure correct read | Exception" {
     var client = try setupFixedReaderWriterMockClient(allocator, io);
     defer teardownFixedReaderWriterMockClient(allocator, &client);
 
-    try ch.protocol.writeVarInt(client.writer.?, @intFromEnum(ch.packet.ServerPacket.Exception));
+    try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.Exception));
 
     const err_code = 7;
     const err_name = "Test error name";
     const err_msg = "This is testing error handling";
     const err_stack = "PLACEHOLDER error stack";
 
-    try client.writer.?.writeInt(u32, err_code, .little);
-    try ch.protocol.writeString(client.writer.?, err_name);
-    try ch.protocol.writeString(client.writer.?, err_msg);
-    try ch.protocol.writeString(client.writer.?, err_stack);
+    try client.writer.writeInt(u32, err_code, .little);
+    try client.writer.writeString(err_name);
+    try client.writer.writeString(err_msg);
+    try client.writer.writeString(err_stack);
 
-    try client.writer.?.writeByte(0); // has_nested
+    try client.writer.writeByte(0); // has_nested
 
     var return_error: ?anyerror = null;
     client.processQueryResponse() catch |err| {
@@ -675,10 +712,10 @@ test "processQueryResponse ensure correct read | Exception" {
 
     try std.testing.expectEqual(0, client.current_block.columns.len);
     try std.testing.expectEqual(client.writer.?.end, client.reader.?.seek);
-    try std.testing.expectEqual(@as(ch.ChError, ch.ChError.QueryFailed), return_error.?);
+    try std.testing.expectEqual(@as(Error, Error.QueryFailed), return_error.?);
 
     try std.testing.expect(client.last_error != null);
-    try std.testing.expectEqual(ch.ch_error.ErrorCode.ServerError, client.last_error.?.code);
+    try std.testing.expectEqual(Error.Code.ServerError, client.last_error.?.code);
     try std.testing.expectEqualStrings(err_msg, client.last_error.?.message);
     try std.testing.expectEqualStrings(err_stack, client.last_error.?.stack_trace.?);
 }
@@ -691,7 +728,7 @@ test "writeLog" {
     const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
     defer allocator.free(os_user);
 
-    var client = ChClient.init(allocator, io, .{
+    var client = Client.init(allocator, io, .{
         .host = "localhost",
         .port = 9000,
         .username = "default",
@@ -704,16 +741,16 @@ test "writeLog" {
     try client.connect();
     defer client.disconnect();
 
-    var audit_log = std.ArrayList(types.Transaction).empty;
+    var audit_log = std.ArrayList(Transaction).empty;
     defer audit_log.deinit(allocator);
     try audit_log.ensureUnusedCapacity(allocator, 4);
 
-    var rows: std.ArrayList(types.Row) = .empty;
+    var rows: std.ArrayList(Transaction.Row) = .empty;
     // deinit through types.Transaction
 
     try rows.ensureUnusedCapacity(allocator, 4);
 
-    var columns: std.ArrayList(types.ColumnChange) = .empty;
+    var columns: std.ArrayList(Transaction.ColumnChange) = .empty;
     defer columns.deinit(allocator);
 
     rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 1, .columns = columns, });
@@ -721,7 +758,7 @@ test "writeLog" {
     rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 3, .columns = columns, });
     rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 1, .columns = columns, });
 
-    audit_log.appendSliceAssumeCapacity(&[_]types.Transaction{
+    audit_log.appendSliceAssumeCapacity(&[_]Transaction{
         .{
             .meta = .{
                 .event_time = Io.Timestamp.fromNanoseconds(53634634000),
@@ -737,68 +774,6 @@ test "writeLog" {
     defer for (audit_log.items) |*item| item.deinit(allocator);
 }
 
-test "parseRow ensure correct output" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-
-    var client = try setupMockClient(allocator, io);
-    defer client.deinit();
-
-    var columns: std.ArrayList(types.ColumnChange) = .empty;
-
-    try columns.ensureUnusedCapacity(allocator, 6);
-
-    columns.appendAssumeCapacity(.{ .has_changes = false, .old_value = try allocator.dupe(u8, "1"), .new_value = try allocator.dupe(u8, "1"), .column_name = try allocator.dupe(u8, "id"), .is_key = true });
-    columns.appendAssumeCapacity(.{ .has_changes = true, .old_value = try allocator.dupe(u8, "1 Apple Park Way"), .new_value = try allocator.dupe(u8, "Googleplex"), .column_name = try allocator.dupe(u8, "address_line_1"), .is_key = false });
-    columns.appendAssumeCapacity(.{ .has_changes = false, .old_value = try allocator.dupe(u8, ""), .new_value = try allocator.dupe(u8, ""), .column_name = try allocator.dupe(u8, "address_line_2"), .is_key = false });
-    columns.appendAssumeCapacity(.{ .has_changes = true, .old_value = try allocator.dupe(u8, "95014"), .new_value = try allocator.dupe(u8, "94043"), .column_name = try allocator.dupe(u8, "postal_code"), .is_key = false });
-    columns.appendAssumeCapacity(.{ .has_changes = true, .old_value = try allocator.dupe(u8, "Cupertino"), .new_value = try allocator.dupe(u8, "Mountain View"), .column_name = try allocator.dupe(u8, "city"), .is_key = false });
-    columns.appendAssumeCapacity(.{ .has_changes = false, .old_value = try allocator.dupe(u8, "US"), .new_value = try allocator.dupe(u8, "US"), .column_name = try allocator.dupe(u8, "country"), .is_key = false });
-
-    var rows: std.ArrayList(types.Row) = .empty;
-    defer {
-        for (rows.items) |*row| row.deinit(allocator);
-        rows.deinit(allocator);
-    }
-
-    try rows.append(allocator, .{
-        .table_name = try allocator.dupe(u8, "test.addresses"),
-        .action = 2,
-        .columns = columns,
-    });
-
-    var insert_values = try InsertValues.init(allocator);
-    defer insert_values.deinit();
-
-    try insert_values.parseRow(rows.items[0]);
-
-    try std.testing.expectEqual(3, insert_values.changed_columns.items.len);
-    try std.testing.expectEqual(3, insert_values.new_values.count());
-    try std.testing.expectEqual(3, insert_values.old_values.count());
-
-    try std.testing.expectEqualStrings("address_line_1", insert_values.changed_columns.items[0].String);
-    try std.testing.expectEqualStrings("postal_code", insert_values.changed_columns.items[1].String);
-    try std.testing.expectEqualStrings("city", insert_values.changed_columns.items[2].String);
-
-    try std.testing.expectEqualStrings("Googleplex", insert_values.new_values.get("address_line_1").?);
-    try std.testing.expectEqualStrings("94043", insert_values.new_values.get("postal_code").?);
-    try std.testing.expectEqualStrings("Mountain View", insert_values.new_values.get("city").?);
-
-    try std.testing.expectEqualStrings("1 Apple Park Way", insert_values.old_values.get("address_line_1").?);
-    try std.testing.expectEqualStrings("95014", insert_values.old_values.get("postal_code").?);
-    try std.testing.expectEqualStrings("Cupertino", insert_values.old_values.get("city").?);
-
-    try std.testing.expectEqual(1, insert_values.primary_keys.count());
-    try std.testing.expectEqualStrings("1", insert_values.primary_keys.get("id").?);
-
-    // try std.testing.expectEqualStrings("42", row.user_id);
-    // try std.testing.expectEqualStrings("192.168.1.50", row.ip_address);
-    // try std.testing.expectEqualStrings("test.addresses", row.table_name);
-    // try std.testing.expectEqual(2, row.action);
-    // try std.testing.expectEqual(793, row.transaction_id);
-    // try std.testing.expectEqual(10, row.event_time);
-}
-
 test "insertRow ensure correct insertion" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -807,7 +782,7 @@ test "insertRow ensure correct insertion" {
     const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
     defer allocator.free(os_user);
 
-    var client = ChClient.init(allocator, io, .{
+    var client = Client.init(allocator, io, .{
         .host = "localhost",
         .port = 9000,
         .username = "default",
@@ -819,7 +794,7 @@ test "insertRow ensure correct insertion" {
 
     try client.connect();
 
-    var columns = std.ArrayList(ch.bulk_insert.Value).empty;
+    var columns = std.ArrayList(Value).empty;
     defer columns.deinit(allocator);
     try columns.ensureUnusedCapacity(allocator, 3);
 
@@ -850,41 +825,36 @@ test "insertRow ensure correct insertion" {
     old_values.putAssumeCapacity("postal_code", "95014");
     old_values.putAssumeCapacity("city", "Mountain View");
 
-    var rows: std.ArrayList(types.Row) = .empty;
+    var rows: std.ArrayList(Transaction.Row) = .empty;
     defer {
         for (rows.items) |*row| allocator.free(row.table_name);
         rows.deinit(allocator);
     }
 
-    try rows.append(allocator, .{
-            .table_name = try allocator.dupe(u8, "test.addresses"),
-            .action = 2,
-            .columns = undefined,
-    });
-
-    const values = InsertValues{
-        .allocator = allocator,
-        .changed_columns = columns,
-        .primary_keys = primary_keys,
-        .new_values = new_values,
-        .old_values = old_values,
+    // todo: finish this (KSWA)
+    const row: Transaction.Row = .{
+        .table_name = try allocator.dupe(u8, "test.addresses"),
+        .action = 2,
+        .columns = .fromOwnedSlice([_]Transaction.ColumnChange{
+            .{ .column_name = "address_line_1", .new_value = "1 Apple Park Way", .old_value = "Googleplex", .has_changes = true, .is_key = false },
+            .{ .column_name = "postal_code", .new_value = "94043", .old_value = "95014", .has_changes = true, .is_key = false },
+            .{ .column_name = "city", .new_value = "Cupertino", .old_value = "Mountain View", .has_changes = true, .is_key = false },
+        }),
     };
-    const row: types.Transaction = .{
-        .meta = .{
+
+    const meta: Transaction.Meta = .{
             .event_time = Io.Timestamp.fromNanoseconds(10000),
             .transaction_id = 793,
             .user_id = try allocator.dupe(u8, "42"),
             .ip_address = try allocator.dupe(u8, "192.168.1.50"),
-        },
-        .rows = rows,
-    };
+        };
 
     defer {
-        allocator.free(row.meta.user_id);
-        allocator.free(row.meta.ip_address);
+        allocator.free(meta.user_id);
+        allocator.free(meta.ip_address);
     }
 
-    var bulk: ch.BulkInsert = try .init(allocator, "entries", &column_definition, 1000);
+    var bulk: BulkInsert = .init(allocator);
     defer bulk.deinit();
 
     client.startInsert("INSERT INTO entries FORMAT Native") catch |err| {
@@ -894,15 +864,8 @@ test "insertRow ensure correct insertion" {
         return err;
     };
 
-    try client.insertRow(&bulk, rows.items[0].table_name, rows.items[0].action, row.meta, values);
-    bulk.flush(io, client.stream.?) catch |err| {
-        std.debug.print("Error: Flush failed, {}\n", .{err});
-        client.processQueryResponse() catch {};
-        if (client.last_error) |e| {
-            std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
-        }
-        return err;
-    };
+    try client.insertRow(&bulk, row, meta);
+    try client.flush();
 
     client.endOfStream() catch |err| {
         std.debug.print("Error: Close failed, {}\n", .{err});
@@ -911,5 +874,8 @@ test "insertRow ensure correct insertion" {
         }
         return err;
     };
+
+    // todo: assert (KSWA)
+    try testing.expectEqual(false);
 }
 

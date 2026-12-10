@@ -43,6 +43,10 @@ pub fn writeAll(w: *Writer, bytes: []const u8) Error!void {
     try w.writer.writeAll(bytes);
 }
 
+pub fn writeByte(w: *Writer, byte: u8) Error!void {
+    try w.writer.writeByte(byte);
+}
+
 pub fn flush(w: *Writer) Error!void {
     try w.writer.flush();
 }

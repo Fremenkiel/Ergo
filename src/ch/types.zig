@@ -9,8 +9,10 @@ pub const ClickHouseType = enum {
     Map,
     LowCardinality,
     IPv4,
+
+    pub const Error = error{ UnsupportedType };
     
-    pub fn fromStr(type_str: []const u8) !ClickHouseType {
+    pub fn fromStr(type_str: []const u8) Error!ClickHouseType {
         if (std.mem.eql(u8, type_str, "UInt64")) return .UInt64;
         if (std.mem.eql(u8, type_str, "String")) return .String;
         if (std.mem.eql(u8, type_str, "IPv4")) return .IPv4;
@@ -20,7 +22,7 @@ pub const ClickHouseType = enum {
         if (std.mem.startsWith(u8, type_str, "Enum8")) return .Enum8;
         if (std.mem.startsWith(u8, type_str, "Map")) return .Map;
         if (std.mem.startsWith(u8, type_str, "LowCardinality")) return .LowCardinality;
-        return error.UnsupportedType;
+        return Error.UnsupportedType;
     }
 
     pub fn isDecimal(self: ClickHouseType) bool {

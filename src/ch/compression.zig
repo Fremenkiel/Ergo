@@ -13,7 +13,9 @@ pub const CompressedData = struct {
     compressed_size: usize,
     data: []const u8,
 
-    pub fn compress(allocator: Allocator, data: []const u8, method: CompressionMethod) !CompressedData {
+    pub const Error = lz4.CompressError;
+
+    pub fn compress(allocator: Allocator, data: []const u8, method: CompressionMethod) Error!CompressedData {
         switch (method) {
             .None => {
                 return CompressedData{
