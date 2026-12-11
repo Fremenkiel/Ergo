@@ -31,6 +31,7 @@ Reconnect handling on error while sending copy done.
 - Validate config
 - config.root tests
 - cli help 
+- Rethink pg reader and writer
 
 ## Tests to do
 pg_client

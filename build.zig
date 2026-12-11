@@ -71,6 +71,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "ssl", .module = ssl_module },
             .{ .name = "lz4", .module = trans_liblz4.mod },
         },
     });

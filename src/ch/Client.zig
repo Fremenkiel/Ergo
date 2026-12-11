@@ -10,16 +10,19 @@ const ArrayList = std.ArrayList;
 
 const assert = std.debug.assert;
 
+const ssl = @import("ssl");
+const TLS = ssl.TLS;
+
 const packet = @import("packet.zig");
 const protocol = @import("protocol.zig");
 
-const Block = @import("Block.zig");
 const Column = @import("Column.zig");
 const BulkInsert = @import("BulkInsert.zig");
 const Error = @import("Error.zig");
 const Transaction = @import("../Transaction.zig");
 const Reader = @import("Reader.zig");
-const Value = @import("InsertValue.zig").Value;
+const Stream = @import("Stream.zig");
+const Value = BulkInsert.Value;
 const Writer = @import("Writer.zig");
 
 pub const Client = @This();
@@ -27,41 +30,65 @@ pub const Client = @This();
 allocator: mem.Allocator,
 io: Io,
 
+host: []const u8,
+port: u16,
+username: []const u8,
+password: []const u8,
+database: []const u8,
+application_name: []const u8,
+tls: TLS,
+os_user: []const u8,
 config: Config,
 
-os_user: []const u8,
-
-stream: ?net.Stream,
+stream: ?Stream,
 
 reader: Reader = undefined,
 writer: Writer = undefined,
-
-read_buf: [8192]u8 = undefined,
-write_buf: [4096]u8 = undefined,
 
 bulk_insert: BulkInsert,
 server_info: ?protocol.ServerInfo,
 last_error: ?*Error,
 
 pub const Config = struct {
+    keepalive: bool = true,
+    keepalive_idle: ?u32 = 30,
+    keepalive_interval: ?u32 = 10,
+    keepalive_count: ?u32 = 3,
 };
 
-pub fn init(allocator: Allocator, io: Io, config: Config, os_user: []const u8) Client {
+pub fn init(
+    allocator: Allocator,
+    io: Io,
+    host: []const u8,
+    port: u16,
+    username: []const u8,
+    password: []const u8,
+    database: []const u8,
+    application_name: []const u8,
+    tls: TLS,
+    os_user: []const u8,
+    config: Config
+    ) Client {
     return .{
         .allocator = allocator,
         .io = io,
+        .host = host,
+        .port = port,
+        .username = username,
+        .password = password,
+        .database = database,
+        .application_name = application_name,
+        .tls = tls,
+        .os_user = os_user,
         .config = config,
         .stream = null,
         .bulk_insert = .init(allocator),
         .server_info = null,
         .last_error = null,
-        .os_user = os_user,
     };
 }
 
 pub fn deinit(c: *Client) void {
-    c.current_block.deinit();
-
     if (c.server_info) |*info| {
         info.deinit(c.allocator);
     }
@@ -78,28 +105,15 @@ pub fn deinit(c: *Client) void {
 }
 
 pub fn connect(c: *Client) !void {
-    const is_unix = c.config.host.len > 0 and c.config.host[0] == '/';
+    c.stream = .init(c.allocator, c.io, c.host, c.port, c.tls, .{
+        .keepalive = c.config.keepalive,
+        .keepalive_idle = c.config.keepalive_idle,
+        .keepalive_interval = c.config.keepalive_interval,
+        .keepalive_count = c.config.keepalive_count,
+    });
 
-    const stream = try blk: {
-        if (is_unix) {
-            if (comptime Io.net.has_unix_sockets == false or std.posix.AF == void) {
-                return error.UnixPathNotSupported;
-            }
-            const addr: Io.net.UnixAddress = try .init(c.config.host);
-            break :blk addr.connect(c.io);
-        }
-        const hostname: Io.net.HostName = try .init(c.config.host);
-        break :blk hostname.connect(c.io, c.config.port, .{ .mode = .stream });
-    };
-    errdefer stream.close(c.io);
-
-    c.stream = stream;
-
-    var reader = stream.reader(c.io, &c.read_buf);
-    c.reader = .init(&reader.interface);
-
-    var writer = stream.writer(c.io, &c.write_buf);
-    c.writer = .init(&writer.interface);
+    c.reader = .init(&c.stream);
+    c.writer = .init(&c.stream);
 
     try protocol.ClientHello.write(c.writer.?, c.config);
     c.server_info = try protocol.ServerInfo.read(c.allocator, c.reader.?);
@@ -107,16 +121,13 @@ pub fn connect(c: *Client) !void {
 
 pub fn disconnect(c: *Client) void {
     if (c.stream) |stream| {
-        stream.close(c.io);
+        stream.deinit(c.allocator);
     }
 
     c.stream = null;
 
     c.reader = undefined;
     c.writer = undefined;
-
-    c.read_buf = undefined;
-    c.write_buf = undefined;
 }
 
 fn ensureStream(c: *Client) !void {
@@ -125,11 +136,10 @@ fn ensureStream(c: *Client) !void {
     }
 }
 
-// todo: change to take (KSWA)
-pub fn readBlock(c: *Client) !Block {
-    try c.ensureStream();
+pub const TakeBlockError = Reader.Error;
 
-    var block: Block = .init(c.allocator);
+pub fn takeBlock(c: *Client) TakeBlockError!void {
+    try c.ensureStream();
 
     const revision = if (c.server_info) |info| info.revision else 0;
 
@@ -149,24 +159,19 @@ pub fn readBlock(c: *Client) !Block {
     }
 
     const num_columns = try c.reader.readVarInt();
-    const num_rows = try c.reader.readVarInt(); 
+    _ = try c.reader.readVarInt(); 
 
-    block.rows = num_rows;
     for (0..num_columns) |_| {
-        const col_name = try c.reader.readString();
-        const col_type_str = try c.reader.readString();
-
-        try block.addColumn(col_name, col_type_str);
+        _ = try c.reader.readString();
+        _ = try c.reader.readString();
     }
-
-    return block;
 }
 
 pub const StartInsertError = error{
 QueryFailed
 } || Allocator.Error || Reader.Error || Writer.Error || Error.InitWithStackError;
 
-pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!?Block {
+pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!void {
     try c.ensureStream();
 
     // todo: this seems wrong (KSWA)
@@ -216,7 +221,7 @@ pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!?Block {
         const packet_type = try c.reader.readVarInt();
         switch (@as(packet.ServerPacket, @enumFromInt(packet_type))) {
             .Data => {
-                return try c.readBlock();
+                return try c.takeBlock();
             },
             .TableColumns => {
                 _ = try c.reader.readString();
@@ -243,8 +248,6 @@ pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!?Block {
             else => {}
         }
     }
-
-    return null;
 }
 
 pub const ProcessQueryResponseError = error{
@@ -259,7 +262,7 @@ pub fn processQueryResponse(c: *Client) ProcessQueryResponseError!void {
 
         switch (@as(packet.ServerPacket, @enumFromInt(packet_type))) {
             .Data => {
-                try c.readBlock();
+                try c.takeBlock();
             },
             .Progress => {
                 _ = try c.reader.takeInt(u64, .little); // rows
@@ -583,23 +586,24 @@ test "readBlock ensure correct read | non-null current_block" {
 
     try writeMockDataBlock(&client);
 
-    const block = try client.readBlock();
-
-    try testing.expect(block != null);
-    try testing.expectEqual(10, block.columns.len);
-    try testing.expectEqual(26, block.rows);
-    try testing.expectEqual(client.writer.?.end, client.reader.?.seek);
-
-    try expectEqualColumnDefinition("event_time", "DateTime64", block.columns[0]);
-    try expectEqualColumnDefinition("transaction_id", "UInt64", block.columns[1]);
-    try expectEqualColumnDefinition("user_id", "String", block.columns[2]);
-    try expectEqualColumnDefinition("table_name", "LowCardinality(String)", block.columns[3]);
-    try expectEqualColumnDefinition("action", "Enum8('INSERT' = 1, 'UPDATE' = 2, 'DELETE' = 3)", block.columns[4]);
-    try expectEqualColumnDefinition("primary_keys", "Map(String, String)", block.columns[5]);
-    try expectEqualColumnDefinition("changed_columns", "Array(String)", block.columns[6]);
-    try expectEqualColumnDefinition("old_values", "Map(String, String)", block.columns[7]);
-    try expectEqualColumnDefinition("new_values", "Map(String, String)", block.columns[8]);
-    try expectEqualColumnDefinition("ip_address", "IPv4", block.columns[9]);
+    // todo: redo this (KSWA)
+    // const block = try client.readBlock();
+    //
+    // try testing.expect(block != null);
+    // try testing.expectEqual(10, block.columns.len);
+    // try testing.expectEqual(26, block.rows);
+    // try testing.expectEqual(client.writer.?.end, client.reader.?.seek);
+    //
+    // try expectEqualColumnDefinition("event_time", "DateTime64", block.columns[0]);
+    // try expectEqualColumnDefinition("transaction_id", "UInt64", block.columns[1]);
+    // try expectEqualColumnDefinition("user_id", "String", block.columns[2]);
+    // try expectEqualColumnDefinition("table_name", "LowCardinality(String)", block.columns[3]);
+    // try expectEqualColumnDefinition("action", "Enum8('INSERT' = 1, 'UPDATE' = 2, 'DELETE' = 3)", block.columns[4]);
+    // try expectEqualColumnDefinition("primary_keys", "Map(String, String)", block.columns[5]);
+    // try expectEqualColumnDefinition("changed_columns", "Array(String)", block.columns[6]);
+    // try expectEqualColumnDefinition("old_values", "Map(String, String)", block.columns[7]);
+    // try expectEqualColumnDefinition("new_values", "Map(String, String)", block.columns[8]);
+    // try expectEqualColumnDefinition("ip_address", "IPv4", block.columns[9]);
 }
 
 fn expectEqualColumnDefinition(name: []const u8, type_str: []const u8, column: Column) !void {
@@ -793,37 +797,6 @@ test "insertRow ensure correct insertion" {
     defer client.deinit();
 
     try client.connect();
-
-    var columns = std.ArrayList(Value).empty;
-    defer columns.deinit(allocator);
-    try columns.ensureUnusedCapacity(allocator, 3);
-
-    columns.appendAssumeCapacity(.{ .String = "address_line_1" });
-    columns.appendAssumeCapacity(.{ .String = "postal_code" });
-    columns.appendAssumeCapacity(.{ .String = "city" });
-
-    var primary_keys = std.StringHashMap([]const u8).init(allocator);
-    defer primary_keys.deinit();
-    try primary_keys.ensureUnusedCapacity(2);
-
-    primary_keys.putAssumeCapacity("id", "1");
-    primary_keys.putAssumeCapacity("user_id", "1");
-
-    var new_values = std.StringHashMap([]const u8).init(allocator);
-    defer new_values.deinit();
-    try new_values.ensureUnusedCapacity(3);
-
-    new_values.putAssumeCapacity("address_line_1", "1 Apple Park Way");
-    new_values.putAssumeCapacity("postal_code", "94043");
-    new_values.putAssumeCapacity("city", "Cupertino");
-
-    var old_values = std.StringHashMap([]const u8).init(allocator);
-    defer old_values.deinit();
-    try old_values.ensureUnusedCapacity(3);
-
-    old_values.putAssumeCapacity("address_line_1", "Googleplex");
-    old_values.putAssumeCapacity("postal_code", "95014");
-    old_values.putAssumeCapacity("city", "Mountain View");
 
     var rows: std.ArrayList(Transaction.Row) = .empty;
     defer {

@@ -26,10 +26,6 @@ const StartupMessage = @import("protocol.zig").StartupMessage;
 
 pub const Stream = struct {
     pub const Config = struct {
-        host: []const u8,
-        port: ?u16,
-        tls: TLS = .off,
-
         keepalive: bool = true,
         keepalive_idle: ?u32 = 30,
         keepalive_interval: ?u32 = 10,
@@ -46,13 +42,13 @@ pub const Stream = struct {
 
     pub const InitError = error{
     SSLNotSupportedByServer
-    } || AttemptConnectionError || KeepaliveError || Allocator.Error || WriteStreamError || ReadStreamError || SSL.InitError;
+    } || AttemptConnectionError || KeepaliveError || Allocator.Error || WriteAllError || ReadError || SSL.InitError;
 
-    pub fn init(allocator: Allocator, io: Io, config: Config) InitError!Stream {
-        const io_stream = try attemptConnection(io, config.host, config.port);
+    pub fn init(allocator: Allocator, io: Io, host: []const u8, port: ?u16, tls: TLS, config: Config) InitError!Stream {
+        const io_stream = try attemptConnection(io, host, port);
         errdefer io_stream.close(io);
 
-        const is_unix = isUnix(config.host);
+        const is_unix = isUnix(host);
 
         if (is_unix == false and config.keepalive == true) {
             try setKeepalive(io_stream.socket.handle, .{
@@ -76,20 +72,19 @@ pub const Stream = struct {
             .io = io,
         };
 
-        // PostgreSQL do not support TLS over unix
-        if (is_unix == false and config.tls != .off)  {
+        if (is_unix == false and tls != .off)  {
             // PostgreSQL TLS starts off as a plain connection which we upgrade
-            try stream.writeStream(&.{ 0, 0, 0, 8, 4, 210, 22, 47 });
+            try stream.writeAll(&.{ 0, 0, 0, 8, 4, 210, 22, 47 });
             var buf = [1]u8{0};
-            _ = try stream.readStream(&buf);
+            _ = try stream.read(&buf);
             if (buf[0] != 'S') {
                 return InitError.SSLNotSupportedByServer;
             }
 
             stream.ssl = try SSL.init(
                 allocator,
-                config.host,
-                config.tls,
+                host,
+                tls,
                 io_stream.socket.handle
             );
         }
@@ -109,45 +104,32 @@ pub const Stream = struct {
         return socketShutdown(self.stream.socket.handle, how);
     }
 
-    pub const WriteStreamError = Io.Writer.Error;
-
-    fn writeStream(self: *@This(), data: []const u8) WriteStreamError!void {
-        var writer = self.stream.writer(self.io, self.buffer);
-        var w = &writer.interface;
-
-        try w.writeAll(data);
-        try w.flush();
-    }
-
-    pub const WriteAllError = SSL.WriteError || WriteStreamError;
+    pub const WriteAllError = SSL.WriteError || Io.Writer.Error;
 
     pub fn writeAll(self: *@This(), data: []const u8) WriteAllError!void {
         if (self.ssl) |*s| {
             return s.write(data);
         }
-        return self.writeStream(data);
+
+        try self.writer.writeAll(data);
+        // todo: seperate flush (KSWA)
+        try self.writer.flush();
     }
 
-    pub const ReadStreamError = Io.Reader.Error || net.Stream.Reader.Error;
-
-    fn readStream(self: *@This(), buf: []u8) ReadStreamError!usize {
-        var vecs: [1][]u8 = .{buf};
-        var reader = self.stream.reader(self.io, &.{});
-        const r = &reader.interface;
-        return r.readVec(&vecs) catch |err| switch (err) {
-            error.ReadFailed => return reader.err orelse err,
-            else => return err,
-        };
-    }
-
-    pub const ReadError = SSL.ReadError || ReadStreamError;
+    pub const ReadError = SSL.ReadError || net.Stream.Reader.Error;
 
     pub fn read(self: *Stream, buf: []u8) ReadError!usize {
         if (self.ssl) |*s| {
             return s.read(buf);
         }
 
-        return self.readStream(buf);
+        var vecs: [1][]u8 = .{buf};
+        const n = try self.stream.read(self.io, &vecs);
+
+        if (n == 0 and buf.len != 0)
+        return ReadError.EndOfStream;
+
+        return n;
     }
 
     pub const ReadWithTimeoutError = error{
@@ -175,18 +157,11 @@ pub const Stream = struct {
     }
 };
 
-pub const KeepaliveConfig = struct {
-    keepalive_idle: ?u32 = 30,
-    keepalive_interval: ?u32 = 10,
-    keepalive_count: ?u32 = 3,
-};
+pub const KeepaliveError = posix.SetSockOptError;
 
-pub const KeepaliveError = error{
-} || posix.SetSockOptError;
-
-fn setKeepalive(handle: posix.socket_t, opts: KeepaliveConfig) KeepaliveError!void {
+fn setKeepalive(handle: posix.socket_t, opts: Stream.Config) KeepaliveError!void {
     const on: c_int = 1;
-    try setSocketOptions(handle, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&on));
+    try posix.setsockopt(handle, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&on));
 
     const TCP = posix.TCP;
     const level = posix.IPPROTO.TCP;
@@ -200,27 +175,23 @@ fn setKeepalive(handle: posix.socket_t, opts: KeepaliveConfig) KeepaliveError!vo
             null;
         if (optname) |name| {
             const v: c_int = @intCast(idle);
-            setSocketOptions(handle, level, name, std.mem.asBytes(&v)) catch {};
+            posix.setsockopt(handle, level, name, std.mem.asBytes(&v)) catch {};
         }
     }
 
     if (opts.keepalive_interval) |intvl| {
         if (comptime @hasDecl(TCP, "KEEPINTVL")) {
             const v: c_int = @intCast(intvl);
-            setSocketOptions(handle, level, TCP.KEEPINTVL, std.mem.asBytes(&v)) catch {};
+            posix.setsockopt(handle, level, TCP.KEEPINTVL, std.mem.asBytes(&v)) catch {};
         }
     }
 
     if (opts.keepalive_count) |cnt| {
         if (comptime @hasDecl(TCP, "KEEPCNT")) {
             const v: c_int = @intCast(cnt);
-            setSocketOptions(handle, level, TCP.KEEPCNT, std.mem.asBytes(&v)) catch {};
+            posix.setsockopt(handle, level, TCP.KEEPCNT, std.mem.asBytes(&v)) catch {};
         }
     }
-}
-
-fn setSocketOptions(fd: posix.socket_t, level: i32, optname: u32, opt: []const u8) posix.SetSockOptError!void {
-    return posix.setsockopt(fd, level, optname, opt);
 }
 
 const ShutdownHow = enum { recv, send, both };

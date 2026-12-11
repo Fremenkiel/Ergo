@@ -140,30 +140,75 @@ pub const SSL = struct {
     }
 
     pub const WriteError = error{
-    SSLWriteFailed,
+    WouldBlock,
+    ConnectionClosed,
+    WriteFailed,
     };
 
-    pub fn write(self: *@This(), data: []const u8) WriteError!void {
+    pub fn write(self: *@This(), data: []const u8) WriteError!usize {
         const result = openssl.SSL_write(self.ssl, data.ptr, @intCast(data.len));
+
         if (result <= 0) {
             self.status = .Invalid;
             printSSLError();
-            return WriteError.SSLWriteFailed;
+
+            const err = openssl.SSL_get_error(self.ssl, result);
+            return switch (err) {
+                openssl.SSL_ERROR_WANT_READ => error.WouldBlock,
+                openssl.SSL_ERROR_WANT_WRITE => error.WouldBlock,
+                openssl.SSL_ERROR_ZERO_RETURN => error.ConnectionClosed,
+                else => error.WriteFailed,
+            };
         }
+
+        return @as(usize, @intCast(result));
     }
 
     pub const ReadError = error{
-    SSLReadFailed,
+    WouldBlock,
+    ConnectionClosed,
+    ReadFailed,
     };
 
-    pub fn read(self: *@This(), buf: []u8) ReadError!usize {
-        var read_len: usize = undefined;
-        const result = openssl.SSL_read_ex(self.ssl, buf.ptr, @intCast(buf.len), &read_len);
+    pub fn read(self: *@This(), buffer: []u8) !usize {
+        const result = openssl.SSL_read(self.ssl, buffer.ptr, @as(c_int, @intCast(buffer.len)));
         if (result <= 0) {
-            return ReadError.SSLReadFailed;
+            const err = openssl.SSL_get_error(self.ssl, result);
+            return switch (err) {
+                openssl.SSL_ERROR_WANT_READ => ReadError.WouldBlock,
+                openssl.SSL_ERROR_WANT_WRITE => ReadError.WouldBlock,
+                openssl.SSL_ERROR_ZERO_RETURN => ReadError.ConnectionClosed,
+                else => ReadError.TlsReadFailed,
+            };
         }
-        return read_len;
+        return @as(usize, @intCast(result));
     }
+
+    // pub const ReadExError = error{
+    // WouldBlock,
+    // ConnectionClosed,
+    // ReadFailed,
+    // };
+    //
+    // pub fn readEx(self: *@This(), buf: []u8) ReadExError!usize {
+    //     var read_len: usize = undefined;
+    //     const result = openssl.SSL_read_ex(self.ssl, buf.ptr, @intCast(buf.len), &read_len);
+    //
+    //     if (result <= 0) {
+    //         self.status = .Invalid;
+    //         printSSLError();
+    //
+    //         const err = openssl.SSL_get_error(self.ssl, result);
+    //         return switch (err) {
+    //             openssl.SSL_ERROR_WANT_READ => error.WouldBlock,
+    //             openssl.SSL_ERROR_WANT_WRITE => error.WouldBlock,
+    //             openssl.SSL_ERROR_ZERO_RETURN => error.ConnectionClosed,
+    //             else => error.ReadFailed,
+    //         };
+    //     }
+    //
+    //     return read_len;
+    // }
 };
 
 const InitializeContextError = error{
@@ -208,6 +253,19 @@ fn initializeContext(config: TLS) InitializeContextError!*SSL_CTX {
 
     return ctx;
 }
+
+
+// if (config.cert_path) |cert| {
+//     if (ssl.SSL_CTX_use_certificate_file(ctx.ssl_ctx, cert.ptr, ssl.SSL_FILETYPE_PEM) != 1) {
+//         return error.LoadCertFailed;
+//     }
+// }
+//
+//     if (config.key_path) |key| {
+//         if (ssl.SSL_CTX_use_PrivateKey_file(ctx.ssl_ctx, key.ptr, ssl.SSL_FILETYPE_PEM) != 1) {
+//             return error.LoadKeyFailed;
+//         }
+//     }
 
 fn printSSLError() void {
     if (builtin.is_test == true) return;

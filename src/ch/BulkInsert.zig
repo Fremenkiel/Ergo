@@ -2,15 +2,15 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const ArrayList = std.ArrayList;
+const StringHashMap = std.StringHashMap;
 
 const block = @import("block.zig");
 const types = @import("types.zig");
-const compression = @import("compression.zig");
 const protocol = @import("protocol.zig");
 const packet = @import("packet.zig");
 
 const Column = @import("Column.zig");
-const Value = @import("InsertValue.zig").Value;
+const CompressedData = @import("CompressedData.zig");
 const Writer = @import("Writer.zig");
 
 pub const BulkInsert = @This();
@@ -20,7 +20,7 @@ table: []const u8,
 columns: [10]Column,
 batch_size: usize,
 current_row: usize,
-compression_method: compression.CompressionMethod,
+compression_method: CompressedData.CompressionMethod,
 
 pub fn init(
 allocator: Allocator
@@ -78,7 +78,7 @@ pub fn addRow(b: *BulkInsert, values: []const Value) AddRowError!bool {
     return b.current_row >= b.batch_size;
 }
 
-pub const FlushError = SerializeError || compression.CompressedData.Error;
+pub const FlushError = SerializeError || CompressedData.Error;
 
 pub fn flush(b: *BulkInsert, writer: *Writer) FlushError!void {
     if (b.current_row == 0) return;
@@ -86,25 +86,17 @@ pub fn flush(b: *BulkInsert, writer: *Writer) FlushError!void {
     try writer.writeVarInt(@intFromEnum(packet.ClientPacket.Data));
     try writer.writeString("");
 
-    if (b.compression_method != .None) {
-        const serialized_data = try b.serialize();
-        defer b.allocator.free(serialized_data);
+    const serialized_data = try b.serialize();
+    defer b.allocator.free(serialized_data);
 
-        var compressed = try compression.CompressedData.compress(
-        b.allocator,
-        serialized_data,
-        b.compression_method,
-        );
-        defer compressed.deinit(b.allocator);
+    var compressed = try CompressedData.compress(
+    b.allocator,
+    serialized_data,
+    b.compression_method,
+    );
+    defer compressed.deinit(b.allocator);
 
-        try writer.writeAll(compressed.data);
-        // try w.writeAll(serialized_data);
-    } else {
-        const serialized_data = try b.serialize();
-        defer b.allocator.free(serialized_data);
-
-        try writer.writeAll(serialized_data);
-    }
+    try writer.writeAll(compressed.data);
 
     try writer.flush();
 
@@ -285,3 +277,13 @@ fn parseIp4ToBytes(ip: []const u8) ParseIp4ToBytesError![4]u8 {
     return bytes;
 }
 
+pub const Value = union(enum) {
+    UInt64: u64,
+    String: []const u8,
+    LowCardinality: []const u8,
+    DateTime64: i64,
+    Enum8: i8,
+    Array: []const Value,
+    Map: StringHashMap([]const u8),
+    IPv4: []const u8,
+};
