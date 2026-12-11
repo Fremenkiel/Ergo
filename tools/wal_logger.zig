@@ -8,7 +8,7 @@ const posix = std.posix;
 
 const assert = std.debug.assert;
 
-const pg = @import("pg");
+const pg = @import("pg/root.zig");
 const types = @import("types");
 
 const application_name = "Ergo WAL logger";

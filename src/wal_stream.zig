@@ -6,7 +6,7 @@ const testing = std.testing;
 const posix = std.posix;
 const assert = std.debug.assert;
 
-const pg = @import("pg");
+const pg = @import("pg/root.zig");
 const types = @import("types");
 // todo: refactor (kevin)
 const pg_client = @import("pg_client.zig");
@@ -40,7 +40,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
         allocator: mem.Allocator,
         io: Io,
 
-        ch_client: *StreamChClient,
+        clickhouse_client: *StreamChClient,
         postgres_client: *StreamPgClient,
         connection_manager: *StreamConnectionManager,
 
@@ -56,7 +56,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
         pub fn init(
         allocator: mem.Allocator,
         io: Io,
-        ch_client: *StreamChClient,
+        clickhouse_client: *StreamChClient,
         postgres_client: *StreamPgClient,
         connection_manager: *StreamConnectionManager,
         duration: ?i64,
@@ -67,7 +67,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
                 .io = io,
                 .duration = Io.Duration.fromMilliseconds(duration orelse 500),
                 .last_write_timestamp = Io.Clock.real.now(io),
-                .ch_client = ch_client,
+                .clickhouse_client = clickhouse_client,
                 .connection_manager = connection_manager,
                 .postgres_client = postgres_client,
                 .transaction_received_barrier = barrier,
@@ -80,6 +80,9 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
 
             self.postgres_client.cancel();
             self.postgres_client.deinit();
+
+            self.clickhouse_client.disconnect();
+            self.clickhouse_client.deinit();
         }
 
         pub fn startStreaming(self: *@This(), wal: []const u8) !void {
@@ -196,7 +199,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
         pub fn flush(self: *@This()) !void {
             if (self.log_array.items.len == 0) return;
 
-            try self.ch_client.writeLog(self.log_array.items);
+            try self.clickhouse_client.writeLog(self.log_array.items);
             for (self.log_array.items) |*entry| entry.deinit(self.allocator);
             self.log_array.clearRetainingCapacity();
 

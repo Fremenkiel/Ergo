@@ -65,40 +65,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // CH Module
-    const ch_module = b.createModule(.{
-        .root_source_file = b.path("src/ch/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "ssl", .module = ssl_module },
-            .{ .name = "lz4", .module = trans_liblz4.mod },
-        },
-    });
-
-    // Pg Module
-    const pg_module = b.addModule("pg", .{
-        .target = target,
-        .root_source_file = b.path("src/pg/root.zig"),
-        .imports = &.{
-            .{ .name = "ssl", .module = ssl_module },
-            .{ .name = "phantom", .module = phantom.module("phantom") },
-        },
-    });
-
-
-    // WTF is this?
-    var column_names = false;
-    const column_names_opt = b.option(bool, "column_names", "");
-
-    if (column_names_opt) |val| {
-        column_names = val;
-    }
-
-    const options = b.addOptions();
-    options.addOption(bool, "column_names", column_names);
-    pg_module.addOptions("config", options);
-
     const exe = b.addExecutable(.{
         .name = "ergo",
         .root_module = b.createModule(.{
@@ -107,8 +73,6 @@ pub fn build(b: *std.Build) void {
             .optimize = .debug,
             .imports = &.{
                 .{ .name = "ssl", .module = ssl_module },
-                .{ .name = "pg", .module = pg_module},
-                .{ .name = "ch", .module = ch_module},
                 .{ .name = "phantom", .module = phantom.module("phantom")},
             },
         }),
@@ -123,34 +87,11 @@ pub fn build(b: *std.Build) void {
 
     run_cmd.addPassthruArgs();
 
-    // CH test
-    const ch_tests = b.addTest(.{
-        .root_module = ch_module,
-        .filters = if (test_filter) |filter| &.{filter} else &.{}
-    });
-    const run_ch_tests = b.addRunArtifact(ch_tests);
-
-    const ch_test_step = b.step("ch_test", "Run ch tests");
-    ch_test_step.dependOn(&run_ch_tests.step);
-
-    // PG test
-    const pg_tests = b.addTest(.{
-        .root_module = pg_module,
-        .filters = if (test_filter) |filter| &.{filter} else &.{}
-    });
-    const run_pg_tests = b.addRunArtifact(pg_tests);
-
-    const pg_test_step = b.step("pg_test", "Run pg tests");
-    pg_test_step.dependOn(&run_pg_tests.step);
-
     // Main test
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
         .filters = if (test_filter) |filter| &.{filter} else &.{}
     });
-
-    exe_tests.root_module.addImport("ch", ch_module);
-    exe_tests.root_module.addImport("pg", pg_module);
 
     const run_exe_tests = b.addRunArtifact(exe_tests);
     // Integration tests launch zig-out/bin/ergo; install the current build first.
@@ -159,8 +100,6 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
 
     test_step.dependOn(b.getInstallStep());
-    test_step.dependOn(&run_ch_tests.step);
-    test_step.dependOn(&run_pg_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
     // Test conn
@@ -173,8 +112,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
     debug_exe.root_module.addImport("ssl", ssl_module);
-    debug_exe.root_module.addImport("pg", pg_module);
-    // debug_exe.root_module.addImport("ch", ch_module);
     debug_exe.root_module.addImport("phantom", phantom.module("phantom"));
 
     b.installArtifact(debug_exe);
@@ -195,7 +132,6 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    wal_logger.root_module.addImport("pg", pg_module);
 
     const run_wal_logger = b.addRunArtifact(wal_logger);
     

@@ -5,7 +5,7 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 
 const ConnectionStates = @import("connection_manager.zig").ConnectionStates;
-const pg = @import("pg");
+const pg = @import("pg/root.zig");
 const pg_client = @import("pg_client.zig");
 const types = @import("types");
 

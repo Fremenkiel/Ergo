@@ -3,7 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
 
-const pg = @import("pg");
+const pg = @import("pg/root.zig");
 const ssl = @import("ssl");
 
 pub const ConnectionStates = enum {

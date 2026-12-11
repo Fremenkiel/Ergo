@@ -56,6 +56,8 @@ pub const Config = struct {
     keepalive_count: ?u32 = 3,
 };
 
+pub const InitError = Allocator.Error || ConnectError;
+
 pub fn init(
     allocator: Allocator,
     io: Io,
@@ -68,8 +70,9 @@ pub fn init(
     tls: TLS,
     os_user: []const u8,
     config: Config
-    ) Client {
-    return .{
+    ) InitError!*Client {
+    var client = try allocator.create(Client);
+    client.* = .{
         .allocator = allocator,
         .io = io,
         .host = host,
@@ -86,6 +89,11 @@ pub fn init(
         .server_info = null,
         .last_error = null,
     };
+    errdefer allocator.destroy(client);
+
+    try client.connect();
+
+    return client;
 }
 
 pub fn deinit(c: *Client) void {
@@ -98,14 +106,18 @@ pub fn deinit(c: *Client) void {
     }
 
     if (c.stream) |stream| {
-        stream.close(c.io);
+        stream.deinit(c.io);
     }
 
     c.bulk_insert.deinit();
+
+    c.allocator.destroy(c);
 }
 
-pub fn connect(c: *Client) !void {
-    c.stream = .init(c.allocator, c.io, c.host, c.port, c.tls, .{
+pub const ConnectError = Stream.InitError || protocol.ClientHello.Error || protocol.ServerInfo.Error;
+
+pub fn connect(c: *Client) ConnectError!void {
+    c.stream = try .init(c.allocator, c.io, c.host, c.port, c.tls, .{
         .keepalive = c.config.keepalive,
         .keepalive_idle = c.config.keepalive_idle,
         .keepalive_interval = c.config.keepalive_interval,

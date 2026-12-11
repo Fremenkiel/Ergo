@@ -10,7 +10,6 @@ const assert = std.debug.assert;
 const ssl = @import("ssl");
 const TLS = ssl.TLS;
 
-const pg = @import("pg");
 const t = @import("t.zig");
 const types = @import("types");
 
@@ -62,7 +61,6 @@ pub const PgClient = struct {
         errdefer allocator.destroy(self);
 
         try self.connect();
-        errdefer self.deinit();
 
         return self;
     }
