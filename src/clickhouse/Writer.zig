@@ -2,14 +2,15 @@ const std = @import("std");
 const Io = std.Io;
 
 const Stream = @import("Stream.zig");
+const Reader = @import("Reader.zig");
 
 pub const Writer = @This();
 
-stream: *Stream,
+inner: *Io.Writer,
 
-pub fn init(stream: *Stream) Writer {
+pub fn init(inner: *Io.Writer) Writer {
     return .{
-        .stream = stream,
+        .inner = inner
     };
 }
 
@@ -17,42 +18,27 @@ pub const Error = Io.Writer.Error;
 
 pub fn writeString(w: *Writer, str: []const u8) Error!void {
     try w.writeVarInt(str.len);
-    try w.writeAll(str);
+    try w.inner.writeAll(str);
 }
 
 pub fn writeVarInt(w: *Writer, value: u64) Error!void {
-    var v = value;
-    while (true) {
-        var byte: u8 = @truncate(v);
-        byte &= 0x7F; // Keep 7 bits
-        v >>= 7;
-        
-        if (v != 0) {
-            byte |= 0x80; // Set continuation bit
-            try w.writeByte(byte);
-        } else {
-            try w.writeByte(byte);
-            break;
-        }
-    }
+    return w.inner.writeLeb128(value);
 }
 
 pub inline fn writeInt(w: *Writer, comptime T: type, value: T, endian: std.lang.Endian) Error!void {
-    var bytes: [@divExact(@typeInfo(T).int.bits, 8)]u8 = undefined;
-    std.mem.writeInt(std.math.ByteAlignedInt(@TypeOf(value)), &bytes, value, endian);
-    return w.writeAll(&bytes);
+    return w.inner.writeInt(T, value, endian);
 }
 
 pub fn writeAll(w: *Writer, bytes: []const u8) Error!void {
-    try w.stream.writeAll(bytes);
+    try w.inner.writeAll(bytes);
 }
 
 pub fn writeByte(w: *Writer, byte: u8) Error!void {
-    try w.stream.writeAll(&.{byte});
+    try w.inner.writeAll(&.{byte});
 }
 
 pub fn flush(w: *Writer) Error!void {
-    try w.stream.flush();
+    try w.inner.flush();
 }
 
 test "writeVarInt: ensure correct encoding" {
@@ -61,8 +47,8 @@ test "writeVarInt: ensure correct encoding" {
     const write_buffer = try allocator.alloc(u8, 512);
     defer allocator.free(write_buffer);
 
-    var writer = Io.Writer.fixed(write_buffer);
-    const w = &writer;
+    var fixed_writer = Io.Writer.fixed(write_buffer);
+    var writer = Writer.init(&fixed_writer);
 
     // zero
     const zero: u8 = 0;
@@ -72,10 +58,10 @@ test "writeVarInt: ensure correct encoding" {
     defer allocator.free(zero_bytes);
     _ = try std.fmt.hexToBytes(zero_bytes, zero_hex);
 
-    try writeVarInt(w, zero);
-    const zero_written_data = w.buffer[0..w.end];
+    try writer.writeVarInt(zero);
+    const zero_written_data = write_buffer[0..fixed_writer.end];
     try std.testing.expectEqualStrings(zero_bytes, zero_written_data);
-    w.end = 0;
+    fixed_writer.end = 0;
 
     // one
     const one: u8 = 1;
@@ -85,10 +71,10 @@ test "writeVarInt: ensure correct encoding" {
     defer allocator.free(one_bytes);
     _ = try std.fmt.hexToBytes(one_bytes, one_hex);
 
-    try writeVarInt(w, one);
-    const one_written_data = w.buffer[0..w.end];
+    try writer.writeVarInt(one);
+    const one_written_data = write_buffer[0..fixed_writer.end];
     try std.testing.expectEqualStrings(one_bytes, one_written_data);
-    w.end = 0;
+    fixed_writer.end = 0;
     
     // u8
     const unsigned8: u8 = 7;
@@ -98,10 +84,10 @@ test "writeVarInt: ensure correct encoding" {
     defer allocator.free(unsigned8_bytes);
     _ = try std.fmt.hexToBytes(unsigned8_bytes, unsigned8_hex);
 
-    try writeVarInt(w, unsigned8);
-    const unsigned8_written_data = w.buffer[0..w.end];
+    try writer.writeVarInt(unsigned8);
+    const unsigned8_written_data = write_buffer[0..fixed_writer.end];
     try std.testing.expectEqualStrings(unsigned8_bytes, unsigned8_written_data);
-    w.end = 0;
+    fixed_writer.end = 0;
 
     // u16
     const unsigned16: u16 = 24090;
@@ -111,10 +97,10 @@ test "writeVarInt: ensure correct encoding" {
     defer allocator.free(unsigned16_bytes);
     _ = try std.fmt.hexToBytes(unsigned16_bytes, unsigned16_hex);
 
-    try writeVarInt(w, unsigned16);
-    const unsigned16_written_data = w.buffer[0..w.end];
+    try writer.writeVarInt(unsigned16);
+    const unsigned16_written_data = write_buffer[0..fixed_writer.end];
     try std.testing.expectEqualStrings(unsigned16_bytes, unsigned16_written_data);
-    w.end = 0;
+    fixed_writer.end = 0;
 
     // u32
     const unsigned32: u32 = 1475382682;
@@ -124,10 +110,10 @@ test "writeVarInt: ensure correct encoding" {
     defer allocator.free(unsigned32_bytes);
     _ = try std.fmt.hexToBytes(unsigned32_bytes, unsigned32_hex);
 
-    try writeVarInt(w, unsigned32);
-    const unsigned32_written_data = w.buffer[0..w.end];
+    try writer.writeVarInt(unsigned32);
+    const unsigned32_written_data = write_buffer[0..fixed_writer.end];
     try std.testing.expectEqualStrings(unsigned32_bytes, unsigned32_written_data);
-    w.end = 0;
+    fixed_writer.end = 0;
 
     // u64
     const unsigned64: u64 = 15596884590815070553;
@@ -137,10 +123,10 @@ test "writeVarInt: ensure correct encoding" {
     defer allocator.free(unsigned64_bytes);
     _ = try std.fmt.hexToBytes(unsigned64_bytes, unsigned64_hex);
 
-    try writeVarInt(w, unsigned64);
-    const unsigned64_written_data = w.buffer[0..w.end];
+    try writer.writeVarInt(unsigned64);
+    const unsigned64_written_data = write_buffer[0..fixed_writer.end];
     try std.testing.expectEqualStrings(unsigned64_bytes, unsigned64_written_data);
-    w.end = 0;
+    fixed_writer.end = 0;
 }
 
 test "writeString: ensure correct decoding" {
@@ -149,32 +135,32 @@ test "writeString: ensure correct decoding" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
-    const w = &writer;
+    var fixed_writer = Io.Writer.fixed(buffer);
+    var writer = Writer.init(&fixed_writer);
 
-    var reader = Io.Reader.fixed(buffer);
-    const r = &reader;
+    var fixed_reader = Io.Reader.fixed(buffer);
+    var reader = Reader.init(&fixed_reader);
 
     // empty
     const empty_str = "";
 
-    try writeString(w, empty_str);
+    try writer.writeString(empty_str);
 
-    const empty_len = try readVarInt(r);
-    const empty_written_data = try r.take(empty_len);
+    const empty_len = try reader.readVarInt();
+    const empty_written_data = try reader.take(empty_len);
     try std.testing.expectEqualStrings(empty_str, empty_written_data);
-    w.end = 0;
-    r.seek = 0;
+    fixed_writer.end = 0;
+    fixed_reader.seek = 0;
 
     // normal
     const normal_str = "this is a test";
 
-    try writeString(w, normal_str);
+    try writer.writeString(normal_str);
 
-    const normal_len = try readVarInt(r);
-    const normal_written_data = try r.take(normal_len);
+    const normal_len = try reader.readVarInt();
+    const normal_written_data = try reader.take(normal_len);
     try std.testing.expectEqualStrings(normal_str, normal_written_data);
-    w.end = 0;
-    r.seek = 0;
+    fixed_writer.end = 0;
+    fixed_reader.seek = 0;
 }
 

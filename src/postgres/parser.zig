@@ -8,9 +8,328 @@ const testing = std.testing;
 const assert = std.debug.assert;
 
 const Timestamp = @import("types.zig").Timestamp;
+const Transaction = @import("../Transaction.zig");
 
-pub const ParseResponse = struct {
-    data: ?Row,
+pub const Parser = @This();
+
+allocator: mem.Allocator,
+
+registry: std.hash_map.HashMap(u32, Table, std.hash_map.AutoContext(u32), 80),
+
+pub fn init(allocator: mem.Allocator) @This() {
+    return .{
+        .allocator = allocator,
+        .registry = .init(allocator)
+    };
+}
+
+pub fn deinit(self: *@This()) void {
+    var it = self.registry.iterator(); 
+    while (it.next()) |table| { table.value_ptr.*.deinit(self.allocator); }
+    self.registry.clearAndFree();
+    self.registry.deinit();
+}
+
+pub const Error = error{
+InvalidMessage,
+InvalidMapType,
+} || Io.Reader.Error || Io.Reader.DelimiterError || InitContextColumnsError || TupleDataError;
+
+pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
+    var response: Response = .empty; 
+
+    if (payload.len == 0) return response;
+
+    var reader = Io.Reader.fixed(payload);
+
+    const msg_type = try reader.takeByte();
+
+    switch (msg_type) {
+        'B' => {
+            // final lsn
+            _ = try reader.takeInt(u64, .big);
+
+            // timestamp
+            _ = try reader.takeInt(u64, .big);
+
+            response.xid = try reader.takeInt(u32, .big);
+
+            return response;
+        },
+        'C' => {
+            // flags
+            _ = try reader.takeByte();
+
+            // lsn of commit
+            _ = try reader.takeInt(u64, .big);
+
+            response.last_lsn = try reader.takeInt(u64, .big);
+            response.timestamp = Timestamp.decode(try reader.takeInt(u64, .big));
+
+            return response;
+        },
+        'R' => {
+            // Relation: send before any insert or update
+            const rel_id = try reader.takeInt(u32, .big);
+
+            const namespace = try reader.takeDelimiter(0);
+            if (namespace == null) {
+                return Error.InvalidMessage;
+            }
+
+            const rel_name = try reader.takeDelimiter(0);
+            if (rel_name == null) {
+                return Error.InvalidMessage;
+            }
+
+            const repl_ident = try reader.takeByte();
+            _ = repl_ident;
+
+            const num_columns = try reader.takeInt(u16, .big);
+
+            var columns: Columns = .empty;
+
+            var i: u16 = 0;
+            while (i < num_columns) : (i += 1) {
+                const flag = try reader.takeByte();
+
+                // col name
+                const column_name = try reader.takeDelimiter(0);
+                if (column_name == null) {
+                    return Error.InvalidMessage;
+                }
+
+                // type_id
+                _ = try reader.takeInt(u32, .big);
+
+                // typemod
+                _ = try reader.takeInt(u32, .big);
+
+                try columns.append(p.allocator, .{ .name = try p.allocator.dupe(u8, column_name.?), .is_key = flag == 1 });
+            }
+
+            var existing_reg = p.registry.fetchRemove(rel_id);
+            if (existing_reg) |*kv| {
+                kv.value.deinit(p.allocator);
+            }
+
+            try p.registry.put(rel_id, .{
+                .namespace = try p.allocator.dupe(u8, namespace.?),
+                .name = try p.allocator.dupe(u8, rel_name.?),
+                .columns = columns,
+            });
+
+            return response;
+
+        },
+        'I' => {
+            const rel_id = try reader.takeInt(u32, .big);
+            const tuple_type = try reader.takeByte();
+
+            if (tuple_type != 'N') {
+                std.debug.print("Error: Received insert with invalid tuple type: {c}\n", .{tuple_type});
+            }
+
+            if (p.registry.get(rel_id)) |table| {
+                const columns = try initContextColumns(p.allocator, table);
+
+                response.data = .{
+                    .table_name = try p.allocator.print("{s}.{s}", .{table.namespace, table.name}),
+                    .action = 1,
+                    .columns = try p.parseTupleData(&reader, columns, .Insert),
+                };
+            } else {
+                std.log.err("Received insert for unknown relation ID {d}\n", .{rel_id});
+            }
+
+            return response;
+        },
+        'U' => {
+            const rel_id = try reader.takeInt(u32, .big);
+            var tuple_type = try reader.takeByte();
+
+            if (p.registry.get(rel_id)) |table| {
+                var columns = try initContextColumns(p.allocator, table);
+                if (tuple_type == 'O' or tuple_type == 'K') {
+                    columns = try p.parseTupleData(&reader, columns, .UpdateOld);
+
+                    tuple_type = try reader.takeByte();
+                }
+
+                if (tuple_type == 'N') {
+                    response.data = .{
+                        .table_name = try std.fmt.allocPrint(p.allocator, "{s}.{s}", .{table.namespace, table.name}),
+                        .action = 2,
+                        .columns = try p.parseTupleData(&reader, columns, .UpdateNew),
+                    };
+                } else {
+                    std.debug.print("Error: Expected 'N', got '{c}'\n", .{tuple_type});
+                }
+            } else {
+                std.debug.print("Error: Received update for unknown relation ID {d}\n", .{rel_id});
+            }
+
+            return response;
+        },
+        'D' => {
+            const rel_id = try reader.takeInt(u32, .big);
+
+            const tuple_type = try reader.takeByte();
+
+            if (p.registry.get(rel_id)) |table| {
+                const columns = try initContextColumns(p.allocator, table);
+                if (tuple_type == 'O' or tuple_type == 'K') {
+                    response.data = .{
+                        .table_name = try p.allocator.print("{s}.{s}", .{table.namespace, table.name}),
+                        .action = 3,
+                        .columns = try p.parseTupleData(&reader, columns, .Delete),
+                    };
+                } else {
+                    std.debug.print("Error: Expected 'O' or 'K', got '{c}'\n", .{tuple_type});
+                }
+            } else {
+                std.debug.print("Error: Received delete for unknown relation ID {d}\n", .{rel_id});
+            }
+
+            return response;
+        },
+        'M' => {
+            const flags = try reader.takeByte();
+            const lsn = try reader.takeInt(u64, .big);
+
+            const prefix = try reader.takeDelimiter(0);
+            if (prefix == null) {
+                return Error.InvalidMessage;
+            }
+
+            const content_len = try reader.takeInt(u32, .big);
+
+            const content = try reader.take(content_len);
+
+            _ = flags;
+            _ = lsn;
+            if (mem.eql(u8, prefix.?, "ergo_meta")) {
+                var it = mem.splitAny(u8, content, ",");
+
+                const user_id_str = it.next() orelse return Error.InvalidMapType;
+                const ip_address_str = it.next() orelse return Error.InvalidMapType;
+
+                var user_id_it = mem.splitAny(u8, user_id_str, ":");
+                var ip_address_it = mem.splitAny(u8, ip_address_str, ":");
+
+                const user_id_key_str = user_id_it.next() orelse return Error.InvalidMapType;
+                const ip_address_key_str = ip_address_it.next() orelse return Error.InvalidMapType;
+
+                const user_id_key = mem.trim(u8, user_id_key_str, " ");
+                const ip_address_key = mem.trim(u8, ip_address_key_str, " ");
+
+                if (!mem.eql(u8, user_id_key, "\"user_id\"")) {
+                    return Error.InvalidMapType;
+                }
+
+                if (!mem.eql(u8, ip_address_key, "\"ip\"")) {
+                    return Error.InvalidMapType;
+                }
+
+                const user_id_value_str = user_id_it.next() orelse return Error.InvalidMapType;
+                const ip_address_value_str = ip_address_it.next() orelse return Error.InvalidMapType;
+
+                const user_id_value = mem.trim(u8, mem.trim(u8, user_id_value_str, " "), "\"");
+                const ip_address_value = mem.trim(u8, mem.trim(u8, ip_address_value_str, " "), "\"");
+
+                const check_str = try p.allocator.print("{s}: \"{s}\", {s}: \"{s}\"", .{user_id_key, user_id_value, ip_address_key, ip_address_value});
+                defer p.allocator.free(check_str);
+                assert(mem.eql(u8, check_str, content));
+
+                response.user_id = try p.allocator.dupe(u8, user_id_value);
+                response.ip_address = try p.allocator.dupe(u8, ip_address_value);
+            }
+
+            return response;
+        },
+        'Y' => {
+            // XID
+            _ = try reader.takeInt(i32, .big);
+
+            // OID
+            _ = try reader.takeInt(i32, .big);
+
+            // namespace
+            _ = try reader.takeDelimiter(0);
+
+            // data type name
+            _ = try reader.takeDelimiter(0);
+
+            return response;
+        },
+        else => {
+            std.debug.print("Unknown pgoutput message type: {c}\n", .{msg_type});
+        }
+    }
+
+    return null;
+}
+
+const TupleDataError = error{
+ColumnMismatch,
+UnknownTupleFormat
+} || Io.Reader.Error || Allocator.Error;
+
+fn parseTupleData(p: *@This(), reader: *Io.Reader, columns: std.ArrayList(Transaction.ColumnChange), action: Action) TupleDataError!std.ArrayList(Transaction.ColumnChange) {
+    const num_columns = try reader.takeInt(u16, .big);
+
+    if (num_columns > columns.items.len) {
+        return TupleDataError.ColumnMismatch;
+    }
+
+    for (columns.items) |*col| {
+        const col_type = try reader.takeByte();
+
+        switch (col_type) {
+            'n' => {
+                // Null
+            },
+            'u' => {
+                // Unchanged TOAST
+            },
+            't' => {
+                const col_len = try reader.takeInt(u32, .big);
+
+                const val_raw = try reader.take(col_len);
+                const val = try p.allocator.dupe(u8, val_raw);
+                errdefer p.allocator.free(val);
+
+                switch (action) {
+                    .Insert => {
+                        col.new_value = val;
+                        col.has_changes = true;
+                    },
+                    .UpdateNew => {
+                        col.new_value = val;
+
+                        if ((col.old_value == null) != (col.new_value == null) or 
+                    (col.old_value != null and col.new_value != null and !std.mem.eql(u8, col.old_value.?, col.new_value.?))) {
+                            col.has_changes = true;
+                        }
+                    },
+                    .UpdateOld => {
+                        col.old_value = val;
+                    },
+                    .Delete => {
+                        col.old_value = val;
+                        col.has_changes = true;
+                    },
+                }
+            },
+            else => return TupleDataError.UnknownTupleFormat,
+        }
+    }
+
+    return columns;
+}
+
+pub const Response = struct {
+    data: ?Transaction.Row,
     last_lsn: ?u64,
     timestamp: ?Io.Timestamp,
     xid: ?u32,
@@ -39,8 +358,6 @@ pub const ParseResponse = struct {
     }
 };
 
-const Row = struct {};
-
 pub const Columns = std.ArrayList(struct {
     name: []const u8,
     is_key: bool,
@@ -68,329 +385,10 @@ const Action = enum(u8) {
     Delete,
 };
 
-pub const Parser = struct {
-    allocator: mem.Allocator,
-
-    registry: std.hash_map.HashMap(u32, Table, std.hash_map.AutoContext(u32), 80),
-
-    pub fn init(allocator: mem.Allocator) @This() {
-        return .{
-            .allocator = allocator,
-            .registry = .init(allocator)
-        };
-    }
-
-    pub fn deinit(self: *@This()) void {
-        var it = self.registry.iterator(); 
-        while (it.next()) |table| { table.value_ptr.*.deinit(self.allocator); }
-        self.registry.clearAndFree();
-        self.registry.deinit();
-    }
-
-    pub const ParseError = error{
-    InvalidMessage,
-    InvalidMapType,
-    } || Io.Reader.Error || Io.Reader.DelimiterError || InitContextColumnsError || ParseTupleDataError;
-
-    pub fn parse(self: *@This(), payload: []const u8) ParseError!?ParseResponse {
-        var response: ParseResponse = .empty; 
-
-        if (payload.len == 0) return response;
-
-        var reader = Io.Reader.fixed(payload);
-
-        const msg_type = try reader.takeByte();
-
-        switch (msg_type) {
-            'B' => {
-                // final lsn
-                _ = try reader.takeInt(u64, .big);
-
-                // timestamp
-                _ = try reader.takeInt(u64, .big);
-
-                response.xid = try reader.takeInt(u32, .big);
-
-                return response;
-            },
-            'C' => {
-                // flags
-                _ = try reader.takeByte();
-                
-                // lsn of commit
-                _ = try reader.takeInt(u64, .big);
-
-                response.last_lsn = try reader.takeInt(u64, .big);
-                response.timestamp = Timestamp.decode(try reader.takeInt(u64, .big));
-
-                return response;
-            },
-            'R' => {
-                // Relation: send before any insert or update
-                const rel_id = try reader.takeInt(u32, .big);
-
-                const namespace = try reader.takeDelimiter(0);
-                if (namespace == null) {
-                    return ParseError.InvalidMessage;
-                }
-
-                const rel_name = try reader.takeDelimiter(0);
-                if (rel_name == null) {
-                    return ParseError.InvalidMessage;
-                }
-
-                const repl_ident = try reader.takeByte();
-                _ = repl_ident;
-
-                const num_columns = try reader.takeInt(u16, .big);
-
-                var columns: Columns = .empty;
-
-                var i: u16 = 0;
-                while (i < num_columns) : (i += 1) {
-                    const flag = try reader.takeByte();
-
-                    // col name
-                    const column_name = try reader.takeDelimiter(0);
-                    if (column_name == null) {
-                        return ParseError.InvalidMessage;
-                    }
-
-                    // type_id
-                    _ = try reader.takeInt(u32, .big);
-
-                    // typemod
-                    _ = try reader.takeInt(u32, .big);
-
-                    try columns.append(self.allocator, .{ .name = try self.allocator.dupe(u8, column_name.?), .is_key = flag == 1 });
-                }
-
-                var existing_reg = self.registry.fetchRemove(rel_id);
-                if (existing_reg) |*kv| {
-                    kv.value.deinit(self.allocator);
-                }
-
-                try self.registry.put(rel_id, .{
-                    .namespace = try self.allocator.dupe(u8, namespace.?),
-                    .name = try self.allocator.dupe(u8, rel_name.?),
-                    .columns = columns,
-                });
-
-                return response;
-
-            },
-            'I' => {
-                const rel_id = try reader.takeInt(u32, .big);
-                const tuple_type = try reader.takeByte();
-
-                if (tuple_type != 'N') {
-                    std.debug.print("Error: Received insert with invalid tuple type: {c}\n", .{tuple_type});
-                }
-
-                if (self.registry.get(rel_id)) |table| {
-                    const columns = try initContextColumns(self.allocator, table);
-
-                    response.data = .{
-                        .table_name = try self.allocator.print("{s}.{s}", .{table.namespace, table.name}),
-                        .action = 1,
-                        .columns = try self.parseTupleData(&reader, columns, .Insert),
-                    };
-                } else {
-                    std.log.err("Received insert for unknown relation ID {d}\n", .{rel_id});
-                }
-
-                return response;
-            },
-            'U' => {
-                const rel_id = try reader.takeInt(u32, .big);
-                var tuple_type = try reader.takeByte();
-
-                if (self.registry.get(rel_id)) |table| {
-                    var columns = try initContextColumns(self.allocator, table);
-                    if (tuple_type == 'O' or tuple_type == 'K') {
-                        columns = try self.parseTupleData(&reader, columns, .UpdateOld);
-
-                        tuple_type = try reader.takeByte();
-                    }
-
-                    if (tuple_type == 'N') {
-                        response.data = .{
-                            .table_name = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{table.namespace, table.name}),
-                            .action = 2,
-                            .columns = try self.parseTupleData(&reader, columns, .UpdateNew),
-                        };
-                    } else {
-                        std.debug.print("Error: Expected 'N', got '{c}'\n", .{tuple_type});
-                    }
-                } else {
-                    std.debug.print("Error: Received update for unknown relation ID {d}\n", .{rel_id});
-                }
-
-                return response;
-            },
-            'D' => {
-                const rel_id = try reader.takeInt(u32, .big);
-
-                const tuple_type = try reader.takeByte();
-
-                if (self.registry.get(rel_id)) |table| {
-                    const columns = try initContextColumns(self.allocator, table);
-                    if (tuple_type == 'O' or tuple_type == 'K') {
-                        response.data = .{
-                            .table_name = try self.allocator.print("{s}.{s}", .{table.namespace, table.name}),
-                            .action = 3,
-                            .columns = try self.parseTupleData(&reader, columns, .Delete),
-                        };
-                    } else {
-                        std.debug.print("Error: Expected 'O' or 'K', got '{c}'\n", .{tuple_type});
-                    }
-                } else {
-                    std.debug.print("Error: Received delete for unknown relation ID {d}\n", .{rel_id});
-                }
-
-                return response;
-            },
-            'M' => {
-                const flags = try reader.takeByte();
-                const lsn = try reader.takeInt(u64, .big);
-
-                const prefix = try reader.takeDelimiter(0);
-                if (prefix == null) {
-                    return ParseError.InvalidMessage;
-                }
-
-                const content_len = try reader.takeInt(u32, .big);
-
-                const content = try reader.take(content_len);
-
-                _ = flags;
-                _ = lsn;
-                if (mem.eql(u8, prefix.?, "ergo_meta")) {
-                    var it = mem.splitAny(u8, content, ",");
-
-                    const user_id_str = it.next() orelse return ParseError.InvalidMapType;
-                    const ip_address_str = it.next() orelse return ParseError.InvalidMapType;
-
-                    var user_id_it = mem.splitAny(u8, user_id_str, ":");
-                    var ip_address_it = mem.splitAny(u8, ip_address_str, ":");
-
-                    const user_id_key_str = user_id_it.next() orelse return ParseError.InvalidMapType;
-                    const ip_address_key_str = ip_address_it.next() orelse return ParseError.InvalidMapType;
-
-                    const user_id_key = mem.trim(u8, user_id_key_str, " ");
-                    const ip_address_key = mem.trim(u8, ip_address_key_str, " ");
-
-                    if (!mem.eql(u8, user_id_key, "\"user_id\"")) {
-                        return ParseError.InvalidMapType;
-                    }
-
-                    if (!mem.eql(u8, ip_address_key, "\"ip\"")) {
-                        return ParseError.InvalidMapType;
-                    }
-
-                    const user_id_value_str = user_id_it.next() orelse return ParseError.InvalidMapType;
-                    const ip_address_value_str = ip_address_it.next() orelse return ParseError.InvalidMapType;
-
-                    const user_id_value = mem.trim(u8, mem.trim(u8, user_id_value_str, " "), "\"");
-                    const ip_address_value = mem.trim(u8, mem.trim(u8, ip_address_value_str, " "), "\"");
-
-                    const check_str = try self.allocator.print("{s}: \"{s}\", {s}: \"{s}\"", .{user_id_key, user_id_value, ip_address_key, ip_address_value});
-                    defer self.allocator.free(check_str);
-                    assert(mem.eql(u8, check_str, content));
-
-                    response.user_id = try self.allocator.dupe(u8, user_id_value);
-                    response.ip_address = try self.allocator.dupe(u8, ip_address_value);
-                }
-
-                return response;
-            },
-            'Y' => {
-                // XID
-                _ = try reader.takeInt(i32, .big);
-
-                // OID
-                _ = try reader.takeInt(i32, .big);
-                
-                // namespace
-                _ = try reader.takeDelimiter(0);
-                
-                // data type name
-                _ = try reader.takeDelimiter(0);
-
-                return response;
-            },
-            else => {
-                std.debug.print("Unknown pgoutput message type: {c}\n", .{msg_type});
-            }
-        }
-
-        return null;
-    }
-
-    const ParseTupleDataError = error{
-    ColumnMismatch,
-    UnknownTupleFormat
-    } || Io.Reader.Error || Allocator.Error;
-
-    fn parseTupleData(self: *@This(), reader: *Io.Reader, columns: std.ArrayList(types.ColumnChange), action: Action) ParseTupleDataError!std.ArrayList(types.ColumnChange) {
-        const num_columns = try reader.takeInt(u16, .big);
-
-        if (num_columns > columns.items.len) {
-            return ParseTupleDataError.ColumnMismatch;
-        }
-
-        for (columns.items) |*col| {
-            const col_type = try reader.takeByte();
-
-            switch (col_type) {
-                'n' => {
-                    // Null
-                },
-                'u' => {
-                    // Unchanged TOAST
-                },
-                't' => {
-                    const col_len = try reader.takeInt(u32, .big);
-
-                    const val_raw = try reader.take(col_len);
-                    const val = try self.allocator.dupe(u8, val_raw);
-                    errdefer self.allocator.free(val);
-
-                    switch (action) {
-                        .Insert => {
-                            col.new_value = val;
-                            col.has_changes = true;
-                        },
-                        .UpdateNew => {
-                            col.new_value = val;
-
-                            if ((col.old_value == null) != (col.new_value == null) or 
-                                (col.old_value != null and col.new_value != null and !std.mem.eql(u8, col.old_value.?, col.new_value.?))) {
-                                col.has_changes = true;
-                            }
-                        },
-                        .UpdateOld => {
-                            col.old_value = val;
-                        },
-                        .Delete => {
-                            col.old_value = val;
-                            col.has_changes = true;
-                        },
-                    }
-                },
-                else => return ParseTupleDataError.UnknownTupleFormat,
-            }
-        }
-
-        return columns;
-    }
-
-};
-
 const InitContextColumnsError = Allocator.Error;
 
-fn initContextColumns(allocator: Allocator, table_def: Table) InitContextColumnsError!std.ArrayList(types.ColumnChange) {
-    var columns: std.ArrayList(types.ColumnChange) = .empty;
+fn initContextColumns(allocator: Allocator, table_def: Table) InitContextColumnsError!std.ArrayList(Transaction.ColumnChange) {
+    var columns: std.ArrayList(Transaction.ColumnChange) = .empty;
     errdefer {
         columns.clearAndFree(allocator);
         columns.deinit(allocator);

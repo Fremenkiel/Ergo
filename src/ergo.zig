@@ -9,7 +9,7 @@ const Config = @import("config/root.zig").Config;
 const clickhouse = @import("clickhouse/root.zig");
 const postgres = @import("postgres/root.zig");
 
-const ConnectionManager = @import("connection_manager.zig").ConnectionManager;
+const ConnectionManager = @import("ConnectionManager.zig");
 const WalStream = @import("wal_stream.zig").WalStream;
 
 const test_hooks = @import("test_hooks.zig");

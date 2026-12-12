@@ -8,61 +8,59 @@ const Writer = @import("Writer.zig");
 
 const Reader = @This();
 
-buf: []u8,
+inner: *Io.Reader,
 
-stream: *Stream,
+pub const Error = error{
+    Overflow,
+    StringTooLong,
+} || Io.Reader.Error;
 
-pub fn init(allocator: Allocator, stream: Stream) Reader {
-    const static = try allocator.alloc(u8, 8192);
-
+pub fn init(inner: *Io.Reader) Reader {
     return .{
-        .stream = stream,
-        .buf = static,
+        .inner = inner,
     };
 }
 
-pub const Error = Io.Reader;
+pub fn readString(self: *Reader) Error![]const u8 {
+    const len = std.math.cast(
+        usize,
+        try self.readVarInt(),
+    ) orelse return error.Overflow;
 
-pub fn readString(self: *Reader) Error![]u8 {
-    const len = try self.readVarInt();
+    if (len > self.inner.buffer.len)
+        return error.StringTooLong;
 
-    return try self.take(len);
+    return self.inner.take(len);
 }
 
 pub fn readVarInt(self: *Reader) Error!u64 {
-    var result: u64 = 0;
-    var shift: u6 = 0;
-    while (true) {
-        const byte = try self.takeByte();
-        const val = @as(u64, byte & 0x7F);
-        result |= (val << shift);
-        
-        if ((byte & 0x80) == 0) break;
-        shift += 7;
-    }
-
-    return result;
-}
-
-pub fn take(r: *Reader, n: usize) Error![]u8 {
-    try r.stream.read(r.buf[0..n]);
-
-    return r.buf[0..n];
+    return self.inner.takeLeb128(u64);
 }
 
 pub fn takeByte(r: *Reader) Error!u8 {
-    try r.stream.read(r.buf[0]);
-
-    return r.buf[0];
+    return r.inner.takeByte();
 }
 
-pub inline fn takeInt(r: *Reader, comptime T: type, endian: std.builtin.Endian) Error!T {
-    const n = @divExact(@typeInfo(T).int.bits, 8);
-    return std.mem.readInt(T, try r.takeArray(n), endian);
+pub fn takeInt(
+    self: *Reader,
+    comptime T: type,
+    endian: std.builtin.Endian,
+) Error!T {
+    return self.inner.takeInt(T, endian);
 }
 
-pub fn takeArray(r: *Reader, comptime n: usize) Error!*[n]u8 {
-    return (try r.take(n))[0..n];
+pub fn take(self: *Reader, n: usize) Error![]u8 {
+    return self.inner.take(n);
+}
+fn readStream(r: *Reader, buf: []u8) Error!usize {
+    return r.stream.read(buf);
+}
+
+fn readFixed(r: *Reader, buf: []u8) Error!usize {
+    var reader = Io.Reader.fixed(r.buf);
+
+    var vecs: [1][]u8 = .{buf};
+    return reader.readVec(&vecs);
 }
 
 test "readVarInt: ensure correct decoding" {
@@ -72,7 +70,6 @@ test "readVarInt: ensure correct decoding" {
     defer allocator.free(read_buffer);
 
     var fixed_reader = Io.Reader.fixed(read_buffer);
-
     var reader = Reader.init(&fixed_reader);
 
     // zero

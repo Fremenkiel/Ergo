@@ -6,16 +6,12 @@ const testing = std.testing;
 const posix = std.posix;
 const assert = std.debug.assert;
 
-const pg = @import("pg/root.zig");
-const types = @import("types");
-// todo: refactor (kevin)
-const pg_client = @import("pg_client.zig");
+const postgres = @import("postgres/root.zig");
 const test_hooks = @import("test_hooks.zig");
+const clickhouse = @import("clickhouse/root.zig");
 
-const ChClient = @import("ch_client.zig").ChClient;
-const ConnectionManager = @import("connection_manager.zig").ConnectionManager;
-const PgClient = pg_client.PgClient;
-const PgClientError = pg_client.PgClientError;
+const ConnectionManager = @import("ConnectionManager.zig").ConnectionManager;
+const Transaction = @import("Transaction.zig");
 
 pub const sync_marker_str = "SYNC_MARKER_REACHED";
 pub const submit_marker_str = "CH_DATA_SUBMITTED_MARKER";
@@ -33,7 +29,7 @@ const StreamStatus = enum(u8) {
     Failed = 4,
 };
 
-pub const WalStream = WalStreamT(ChClient, PgClient, ConnectionManager);
+pub const WalStream = WalStreamT(clickhouse.Client, postgres.Client, ConnectionManager);
 
 pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, comptime StreamConnectionManager: type) type {
     return struct {
@@ -46,7 +42,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
 
         duration: Io.Duration,
         last_write_timestamp: Io.Timestamp,
-        log_array: std.ArrayList(types.Transaction) = .empty,
+        log_array: std.ArrayList(Transaction) = .empty,
 
         status: StreamStatus = .Idle,
 
@@ -146,7 +142,7 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
                 }
 
                 switch (self.postgres_client.server_status) {
-                    pg.ServerPacket.XLogData => {
+                    postgres.packet.ServerPacket.XLogData => {
                         if (self.status != .CopyData) self.status = .CopyData;
                         
                         if (response) |*tx| {
@@ -186,10 +182,10 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
                         // }
 
                     },
-                    pg.ServerPacket.Keepalive => {},
-                    pg.ServerPacket.CopyDone => {},
-                    pg.ServerPacket.CommandComplete => {},
-                    pg.ServerPacket.ReadyForQuery => {
+                    postgres.packet.ServerPacket.Keepalive => {},
+                    postgres.packet.ServerPacket.CopyDone => {},
+                    postgres.packet.ServerPacket.CommandComplete => {},
+                    postgres.packet.ServerPacket.ReadyForQuery => {
                         self.status = .Idle;
                     },
                 }

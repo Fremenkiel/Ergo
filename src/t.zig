@@ -4,12 +4,8 @@ const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 
-const ConnectionStates = @import("connection_manager.zig").ConnectionStates;
-const pg = @import("pg/root.zig");
-const pg_client = @import("pg_client.zig");
-const types = @import("types");
-
-const PgClient = pg_client.PgClient;
+const ConnectionStates = @import("ConnectionManager.zig");
+const postgres = @import("postgres/root.zig");
 
 pub const AllTypesColumn = enum { 
     id,
@@ -57,111 +53,111 @@ pub const AllTypesColumn = enum {
     col_macaddr8_arr,
 };
 
-pub const ChClient = struct {
-    allocator: mem.Allocator,
-    written_logs: std.ArrayList(types.Transaction) = .empty,
+// pub const ChClient = struct {
+//     allocator: mem.Allocator,
+//     written_logs: std.ArrayList(types.Transaction) = .empty,
+//
+//     pub fn init(allocator: mem.Allocator) @This() {
+//         return .{.allocator = allocator};
+//     }
+//
+//     pub fn deinit(self: *@This()) void {
+//         for (self.written_logs.items) |*item| item.deinit(self.allocator);
+//         self.written_logs.deinit(self.allocator);
+//     }
+//
+//     pub fn writeLog(self: *@This(), transactions: []types.Transaction) !void {
+//         std.log.debug("writing log, transaction len: {d}", .{transactions.len});
+//         var copy_slice = try self.allocator.alloc(types.Transaction, transactions.len);
+//         for (transactions) |*transaction| {
+//             var new_val: []const u8 = "null";
+//             if (transaction.rows.items[0].columns.items[0].new_value != null) { new_val = transaction.rows.items[0].columns.items[0].new_value.?; }
+//             std.log.debug("row len: {d}, table name: {s}, action: {d}, col len: {d}, first col name: {s}, first col new_value: {s}", .{transaction.rows.items.len, transaction.rows.items[0].table_name, transaction.rows.items[0].action, transaction.rows.items[0].columns.items.len,
+//                 transaction.rows.items[0].columns.items[0].column_name,
+//                 new_val
+//             });
+//         }
+//         for (transactions, 0..) |*transaction, i| copy_slice[i] = try transaction.copy(self.allocator);
+//
+//         try self.written_logs.appendSlice(self.allocator, copy_slice);
+//         self.allocator.free(copy_slice);
+//     }
+// };
 
-    pub fn init(allocator: mem.Allocator) @This() {
-        return .{.allocator = allocator};
-    }
-
-    pub fn deinit(self: *@This()) void {
-        for (self.written_logs.items) |*item| item.deinit(self.allocator);
-        self.written_logs.deinit(self.allocator);
-    }
-
-    pub fn writeLog(self: *@This(), transactions: []types.Transaction) !void {
-        std.log.debug("writing log, transaction len: {d}", .{transactions.len});
-        var copy_slice = try self.allocator.alloc(types.Transaction, transactions.len);
-        for (transactions) |*transaction| {
-            var new_val: []const u8 = "null";
-            if (transaction.rows.items[0].columns.items[0].new_value != null) { new_val = transaction.rows.items[0].columns.items[0].new_value.?; }
-            std.log.debug("row len: {d}, table name: {s}, action: {d}, col len: {d}, first col name: {s}, first col new_value: {s}", .{transaction.rows.items.len, transaction.rows.items[0].table_name, transaction.rows.items[0].action, transaction.rows.items[0].columns.items.len,
-                transaction.rows.items[0].columns.items[0].column_name,
-                new_val
-            });
-        }
-        for (transactions, 0..) |*transaction, i| copy_slice[i] = try transaction.copy(self.allocator);
-
-        try self.written_logs.appendSlice(self.allocator, copy_slice);
-        self.allocator.free(copy_slice);
-    }
-};
-
-pub const TestPgClient = struct {
-    allocator: mem.Allocator,
-    io: Io,
-
-    responses: std.ArrayList(types.Transaction),
-    peek: u8 = 0,
-
-    opts: void,
-
-    server_status: pg.ServerPacket,
-    parser: pg.Parser,
-
-    conn: *bool,
-
-    pub fn init(allocator: mem.Allocator, io: Io, responses: std.ArrayList(types.Transaction)) PgClient.InitError!@This() {
-        const conn = try allocator.create(bool);
-        conn.* = true;
-        return .{
-            .allocator = allocator,
-            .io = io,
-            .responses = responses,
-            .opts = {},
-            .conn = conn,
-            .server_status = .ReadyForQuery,
-            .parser = .init(allocator),
-        };
-    }
-
-    pub fn cancel(self: *@This()) void {
-        self.conn.* = false;
-    }
-
-    pub fn deinit(self: *@This()) void {
-        self.allocator.destroy(self.conn);
-    }
-
-    pub fn startFlow(self: *@This(), wal: []const u8, timeout_ms: i32) PgClient.StartFlowError!void {
-        _ = timeout_ms;
-        _ = wal;
-        if (!self.conn.*) return PgClient.StartFlowError.WriteFailed;
-    }
-
-    pub fn endFlow(self: *@This(), wal: []const u8) PgClient.EndFlowError!void {
-        _ = wal;
-        if (!self.conn.*) return PgClient.EndFlowError.WriteFailed;
-    }
-
-    pub fn sendCopyDone(self: *@This()) PgClient.SendCopyDoneError!void {
-        self.server_status = .ReadyForQuery;
-    }
-
-    pub fn readWAL(self: *@This()) PgClient.ReadWALError!?types.Transaction {
-        if (self.peek == self.responses.items.len) {
-            return null;
-        }
-
-        self.server_status = .XLogData;
-        const response = self.responses.items[self.peek];
-        self.peek += 1;
-
-        return response;
-    }
-
-    pub fn connect(self: *@This()) PgClient.ConnectError!*bool {
-        const new_conn = try self.allocator.create(bool);
-        new_conn.* = true;
-        return new_conn;
-    }
-
-    pub fn reconnect(self: *@This()) PgClient.ReconnectError!void {
-        const new_conn = try self.allocator.create(bool);
-        new_conn.* = true;
-    }
-};
+// pub const TestPgClient = struct {
+//     allocator: mem.Allocator,
+//     io: Io,
+//
+//     responses: std.ArrayList(types.Transaction),
+//     peek: u8 = 0,
+//
+//     opts: void,
+//
+//     server_status: pg.ServerPacket,
+//     parser: pg.Parser,
+//
+//     conn: *bool,
+//
+//     pub fn init(allocator: mem.Allocator, io: Io, responses: std.ArrayList(types.Transaction)) PgClient.InitError!@This() {
+//         const conn = try allocator.create(bool);
+//         conn.* = true;
+//         return .{
+//             .allocator = allocator,
+//             .io = io,
+//             .responses = responses,
+//             .opts = {},
+//             .conn = conn,
+//             .server_status = .ReadyForQuery,
+//             .parser = .init(allocator),
+//         };
+//     }
+//
+//     pub fn cancel(self: *@This()) void {
+//         self.conn.* = false;
+//     }
+//
+//     pub fn deinit(self: *@This()) void {
+//         self.allocator.destroy(self.conn);
+//     }
+//
+//     pub fn startFlow(self: *@This(), wal: []const u8, timeout_ms: i32) PgClient.StartFlowError!void {
+//         _ = timeout_ms;
+//         _ = wal;
+//         if (!self.conn.*) return PgClient.StartFlowError.WriteFailed;
+//     }
+//
+//     pub fn endFlow(self: *@This(), wal: []const u8) PgClient.EndFlowError!void {
+//         _ = wal;
+//         if (!self.conn.*) return PgClient.EndFlowError.WriteFailed;
+//     }
+//
+//     pub fn sendCopyDone(self: *@This()) PgClient.SendCopyDoneError!void {
+//         self.server_status = .ReadyForQuery;
+//     }
+//
+//     pub fn readWAL(self: *@This()) PgClient.ReadWALError!?types.Transaction {
+//         if (self.peek == self.responses.items.len) {
+//             return null;
+//         }
+//
+//         self.server_status = .XLogData;
+//         const response = self.responses.items[self.peek];
+//         self.peek += 1;
+//
+//         return response;
+//     }
+//
+//     pub fn connect(self: *@This()) PgClient.ConnectError!*bool {
+//         const new_conn = try self.allocator.create(bool);
+//         new_conn.* = true;
+//         return new_conn;
+//     }
+//
+//     pub fn reconnect(self: *@This()) PgClient.ReconnectError!void {
+//         const new_conn = try self.allocator.create(bool);
+//         new_conn.* = true;
+//     }
+// };
 
 pub const ConnectionManager = struct {
     allocator: mem.Allocator,

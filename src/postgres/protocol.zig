@@ -5,7 +5,6 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
 
-const conn = @import("conn.zig");
 const root = @import("root.zig");
 
 const Stream = @import("stream.zig").Stream;
@@ -28,245 +27,190 @@ InvalidMessageType,
 InvalidStringDelimitor
 };
 
-pub const StartupMessageOpts = struct {
+pub const StartupMessage = struct {
+    const startup_message_protocol: []const u8 = &[_]u8{ 0, 3, 0, 0 };
+
+    pub fn write(
+    writer: *Io.Writer,
     username: []const u8,
     database: []const u8,
     application_name: []const u8,
-    startup_parameters: ?std.hash_map.StringHashMap([]const u8),
+    startup_parameters: ?std.hash_map.StringHashMap([]const u8)
+    ) Io.Writer.Error!void {
+        var payload_len: u64 = 4 + 1; // len + end zero
+        payload_len += startup_message_protocol.len;
+        payload_len += user_key.len + username.len + 2;
+        payload_len += database_key.len + database.len + 2;
+        payload_len += application_name_key.len + application_name.len + 2;
+        payload_len += replication_key.len + replication_value.len + 2;
+
+        if (startup_parameters) |parameters| {
+            var it = parameters.iterator();
+            while (it.next()) |kv| {
+                // +2 because both key and value are null-terminated
+                payload_len += kv.key_ptr.len + kv.value_ptr.len + 2;
+            }
+        }
+
+        try writer.writeInt(u32, @intCast(payload_len), .big);
+        try writer.writeAll(startup_message_protocol);
+
+        try writer.writeAll(user_key);
+        try writer.writeByte(0);
+        try writer.writeAll(username);
+        try writer.writeByte(0);
+
+        try writer.writeAll(database_key);
+        try writer.writeByte(0);
+        try writer.writeAll(database);
+        try writer.writeByte(0);
+
+        try writer.writeAll(application_name_key);
+        try writer.writeByte(0);
+        try writer.writeAll(application_name);
+        try writer.writeByte(0);
+
+        if (startup_parameters) |parameters| {
+            var it = parameters.iterator();
+            while (it.next()) |kv| {
+                try writer.writeAll(kv.key_ptr.*);
+                try writer.writeByte(0);
+                try writer.writeAll(kv.value_ptr.*);
+                try writer.writeByte(0);
+            }
+        }
+
+        try writer.writeAll(replication_key);
+        try writer.writeByte(0);
+        try writer.writeAll(replication_value);
+        try writer.writeByte(0);
+
+        try writer.writeByte(0);
+
+        try writer.flush();
+    }
 };
 
-pub const StartupMessage = StartupMessageT(Stream);
+pub const SASLResponse = struct {
+    pub const Error = ProtocolError || Io.Writer.Error;
 
-pub fn StartupMessageT(comptime ProtocolStream: type) type {
-    return struct {
-        const startup_message_protocol: []const u8 = &[_]u8{ 0, 3, 0, 0 };
+    pub fn write(writer: *Io.Writer, data: []const u8) Error!void {
+        // 4 +   N
+        // len + $data
+        const payload_len = 4 + data.len;
 
-        pub const WriteError = Io.Writer.Error || Allocator.Error || ProtocolStream.WriteAllError;
+        const total_length = payload_len + 1;
+        if (total_length != @sizeOf(u8) + @sizeOf(u32) + data.len) return Error.InvalidMessageLength;
 
-        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, opts: StartupMessageOpts) WriteError!void {
-            var payload_len: u64 = 4 + 1; // len + end zero
-            payload_len += startup_message_protocol.len;
-            payload_len += user_key.len + opts.username.len + 2;
-            payload_len += database_key.len + opts.database.len + 2;
-            payload_len += application_name_key.len + opts.application_name.len + 2;
-            payload_len += replication_key.len + replication_value.len + 2;
+        if (writer.buffer.len < total_length) return Error.InvalidBufferLength;
 
-            if (opts.startup_parameters) |startup_parameters| {
-                var it = startup_parameters.iterator();
-                while (it.next()) |kv| {
-                    // +2 because both key and value are null-terminated
-                    payload_len += kv.key_ptr.len + kv.value_ptr.len + 2;
-                }
-            }
+        try writer.writeByte('p');
+        try writer.writeInt(u32, @intCast(payload_len), .big);
+        try writer.writeAll(data);
 
-            var buf: []u8 = undefined;
-            buf = try allocator.alloc(u8, payload_len);
-            defer allocator.free(buf);
-
-            var writer = Io.Writer.fixed(buf);
-
-            try writer.writeInt(u32, @intCast(payload_len), .big);
-            try writer.writeAll(startup_message_protocol);
-
-            try writer.writeAll(user_key);
-            try writer.writeByte(0);
-            try writer.writeAll(opts.username);
-            try writer.writeByte(0);
-
-            try writer.writeAll(database_key);
-            try writer.writeByte(0);
-            try writer.writeAll(opts.database);
-            try writer.writeByte(0);
-
-            try writer.writeAll(application_name_key);
-            try writer.writeByte(0);
-            try writer.writeAll(opts.application_name);
-            try writer.writeByte(0);
-
-            if (opts.startup_parameters) |startup_parameters| {
-                var it = startup_parameters.iterator();
-                while (it.next()) |kv| {
-                    try writer.writeAll(kv.key_ptr.*);
-                    try writer.writeByte(0);
-                    try writer.writeAll(kv.value_ptr.*);
-                    try writer.writeByte(0);
-                }
-            }
-
-            try writer.writeAll(replication_key);
-            try writer.writeByte(0);
-            try writer.writeAll(replication_value);
-            try writer.writeByte(0);
-
-            try writer.writeByte(0);
-
-            try stream.writeAll(buf);
+        try writer.flush();
         }
     };
-}
 
-pub const SASLResponse = SASLResponseT(Stream);
+pub const SASLInitialResponse = struct {
+    pub const Error = error{
+    InvalidWrite
+} || ProtocolError || Io.Writer.Error;
 
-pub fn SASLResponseT(comptime ProtocolStream: type) type {
-    return struct {
-        pub const WriteError = ProtocolError || Io.Writer.Error || Allocator.Error || ProtocolStream.WriteAllError;
+    pub fn write(writer: *Io.Writer, response: []const u8, mechanism: []const u8) Error!void {
+        // 4 +   M          + 1 + 4             + R
+        // len + $mechanism + 0 + $response.len + $response
+        const payload_len = 9 + mechanism.len + response.len;
 
-        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, data: []const u8) WriteError!void {
-            // 4 +   N
-            // len + $data
-            const payload_len = 4 + data.len;
+        const total_length = payload_len + 1;
+        if (total_length != @sizeOf(u8) + @sizeOf(u32) + mechanism.len + @sizeOf(u8) + @sizeOf(u32) + response.len) return Error.InvalidMessageLength;
 
-            const total_length = payload_len + 1;
-            if (total_length != @sizeOf(u8) + @sizeOf(u32) + data.len) return WriteError.InvalidMessageLength;
+        if (writer.buffer.len < total_length) return Error.InvalidBufferLength;
 
-            var buf: []u8 = undefined;
-            buf = try allocator.alloc(u8, total_length);
-            defer allocator.free(buf);
-            if (buf.len != total_length) return WriteError.InvalidBufferLength;
+        try writer.writeByte('p');
+        try writer.writeInt(u32, @intCast(payload_len), .big);
+        try writer.writeAll(mechanism);
+        try writer.writeByte(0);
+        try writer.writeInt(u32, @intCast(response.len), .big);
+        try writer.writeAll(response);
 
-            var writer = Io.Writer.fixed(buf);
+        if (writer.buffer[0] != 'p') return Error.InvalidMessageType;
 
-            try writer.writeByte('p');
-            try writer.writeInt(u32, @intCast(payload_len), .big);
-            try writer.writeAll(data);
+        // -1 for index offset, +1 for the next byte.
+        if (writer.buffer[@sizeOf(u8) + @sizeOf(u32) + mechanism.len] != 0) return Error.InvalidStringDelimitor;
 
-            if (buf[0] != 'p') return WriteError.InvalidMessageType;
+        if (writer.end != total_length) return Error.InvalidWrite;
 
-            try stream.writeAll(buf);
-        }
-    };
-}
+        try writer.flush();
+    }
+};
 
-pub const SASLInitialResponse = SASLInitialResponseT(Stream);
+pub const Query = struct {
+    pub const Error = ProtocolError || Io.Writer.Error;
 
-pub fn SASLInitialResponseT(comptime ProtocolStream: type) type {
-    return struct {
-        pub const WriteError = error{
-        InvalidWrite
-        } || ProtocolError || Io.Writer.Error || Allocator.Error || ProtocolStream.WriteAllError;
+    pub fn write(writer: *Io.Writer, sql: []const u8) Error!void {
+        if (sql.len <= 0) return ProtocolError.InvalidData;
 
-        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, response: []const u8, mechanism: []const u8) WriteError!void {
-            // 4 +   M          + 1 + 4             + R
-            // len + $mechanism + 0 + $response.len + $response
-            const payload_len = 9 + mechanism.len + response.len;
+        // 4   + S    + 1
+        // len + $sql + 0
+        const payload_len = 5 + sql.len;
 
-            const total_length = payload_len + 1;
-            if (total_length != @sizeOf(u8) + @sizeOf(u32) + mechanism.len + @sizeOf(u8) + @sizeOf(u32) + response.len) return WriteError.InvalidMessageLength;
+        // +1 for the type field, 'Q'
+        const total_length = payload_len + 1;
+        if (total_length != @sizeOf(u8) + @sizeOf(u32) + sql.len + @sizeOf(u8)) return Error.InvalidMessageLength;
 
-            var buf: []u8 = undefined;
-            buf = try allocator.alloc(u8, total_length);
-            defer allocator.free(buf);
-            if (buf.len != total_length) return WriteError.InvalidBufferLength;
+        if (writer.buffer.len < total_length) return Error.InvalidBufferLength;
 
-            var writer = Io.Writer.fixed(buf);
+        try writer.writeByte('Q');
+        try writer.writeInt(u32, @intCast(payload_len), .big);
+        try writer.writeAll(sql);
+        try writer.writeByte(0);
 
-            try writer.writeByte('p');
-            try writer.writeInt(u32, @intCast(payload_len), .big);
-            try writer.writeAll(mechanism);
-            try writer.writeByte(0);
-            try writer.writeInt(u32, @intCast(response.len), .big);
-            try writer.writeAll(response);
+        if (writer.buffer[0] != 'Q') return Error.InvalidMessageType;
+        if (writer.buffer[@sizeOf(u8) + @sizeOf(u32) + sql.len] != 0) return Error.InvalidStringDelimitor;
 
-            if (buf[0] != 'p') return WriteError.InvalidMessageType;
+        try writer.flush();
+    }
+};
 
-            // -1 for index offset, +1 for the next byte.
-            if (buf[@sizeOf(u8) + @sizeOf(u32) + mechanism.len] != 0) return WriteError.InvalidStringDelimitor;
+pub const PasswordMessage = struct {
+    pub const Error = ProtocolError || Io.Writer.Error;
 
-            if (writer.end != total_length) return WriteError.InvalidWrite;
+    pub fn write(writer: *Io.Writer, password: []const u8) Error!void {
+        // +4 since the payload length includes the length itself
+        // +1 for null terminated string
+        const payload_len = password.len + 5;
 
-            try stream.writeAll(buf);
-        }
-    };
-}
+        // +1 for the type field, 'p'
+        const total_length = payload_len + 1;
+        if (total_length != @sizeOf(u8) + @sizeOf(u32) + password.len + @sizeOf(u8)) return Error.InvalidMessageLength;
 
-pub const Query = QueryT(Stream);
+        if (writer.buffer.len < total_length) return Error.InvalidBufferLength;
 
-pub fn QueryT(comptime ProtocolStream: type) type {
-    return struct {
-        pub const WriteError = ProtocolError || Io.Writer.Error || Allocator.Error || ProtocolStream.WriteAllError;
+        try writer.writeByte('p');
+        try writer.writeInt(u32, @intCast(payload_len), .big);
+        try writer.writeAll(password);
+        try writer.writeByte(0);
 
-        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, sql: []const u8) WriteError!void {
-            if (sql.len <= 0) return ProtocolError.InvalidData;
+        if (writer.buffer[0] != 'p') return Error.InvalidMessageType;
+        if (writer.buffer[@sizeOf(u8) + @sizeOf(u32) + password.len] != 0) return Error.InvalidStringDelimitor;
 
-            // 4   + S    + 1
-            // len + $sql + 0
-            const payload_len = 5 + sql.len;
+        try writer.flush();
+    }
+};
 
-            // +1 for the type field, 'Q'
-            const total_length = payload_len + 1;
-            if (total_length != @sizeOf(u8) + @sizeOf(u32) + sql.len + @sizeOf(u8)) return WriteError.InvalidMessageLength;
+const CopyDone = struct {
+    pub const Error = Io.Writer.Error;
 
-            var buf: []u8 = undefined;
-            buf = try allocator.alloc(u8, total_length);
-            defer allocator.free(buf);
-            if (buf.len != total_length) return WriteError.InvalidBufferLength;
+    pub fn write(writer: *Io.Writer) Error!void {
+        var len_buf: [4]u8 = undefined;
+        mem.writeInt(i32, &len_buf, 4, .big);
 
-            var writer = Io.Writer.fixed(buf);
-
-            try writer.writeByte('Q');
-            try writer.writeInt(u32, @intCast(payload_len), .big);
-            try writer.writeAll(sql);
-            try writer.writeByte(0);
-
-            if (buf[0] != 'Q') return WriteError.InvalidMessageType;
-            if (buf[buf.len - 1] != 0) return WriteError.InvalidStringDelimitor;
-
-            try stream.writeAll(buf);
-        }
-    };
-}
-
-pub const PasswordMessage = PasswordMessageT(Stream);
-
-pub fn PasswordMessageT(comptime ProtocolStream: type) type {
-    return struct {
-        pub const WriteError = ProtocolError || Io.Writer.Error || Allocator.Error || ProtocolStream.WriteAllError;
-
-        pub fn write(allocator: mem.Allocator, stream: *ProtocolStream, password: []const u8) WriteError!void {
-            // +4 since the payload length includes the length itself
-            // +1 for null terminated string
-            const payload_len = password.len + 5;
-
-            // +1 for the type field, 'p'
-            const total_length = payload_len + 1;
-            if (total_length != @sizeOf(u8) + @sizeOf(u32) + password.len + @sizeOf(u8)) return WriteError.InvalidMessageLength;
-
-            var buf: []u8 = undefined;
-            buf = try allocator.alloc(u8, total_length);
-            defer allocator.free(buf);
-            if (buf.len != total_length) return WriteError.InvalidBufferLength;
-
-            var writer = Io.Writer.fixed(buf);
-
-            try writer.writeByte('p');
-            try writer.writeInt(u32, @intCast(payload_len), .big);
-            try writer.writeAll(password);
-            try writer.writeByte(0);
-
-            if (buf[0] != 'p') return WriteError.InvalidMessageType;
-            if (buf[buf.len - 1] != 0) return WriteError.InvalidStringDelimitor;
-
-            try stream.writeAll(buf);
-        }
-    };
-}
-
-pub const CopyDone = CopyDoneT(Stream);
-
-fn CopyDoneT(comptime ProtocolStream: type) type {
-    return struct {
-        pub const WriteError = ProtocolStream.WriteAllError;
-
-        pub fn write(stream: *ProtocolStream) WriteError!void {
-            var len_buf: [4]u8 = undefined;
-            mem.writeInt(i32, &len_buf, 4, .big);
-
-            try stream.writeAll("c");
-            try stream.writeAll(&len_buf);
-        }
-    };
-}
-
+        try writer.writeAll("c");
+        try writer.writeAll(&len_buf);
+        try writer.flush();
+    }
+};
 
 pub const CommandComplete = struct {
     pub const ParseError = error{
@@ -404,17 +348,16 @@ pub fn readOptionalString(reader: *Io.Reader) ReadOptionalStringError!?[]const u
     return value;
 }
 
-const t = @import("t.zig");
 test "StartupMessage: write" {
     const allocator = testing.allocator;
 
-    var mock_stream = try t.Stream.init(allocator, null);
-    defer mock_stream.deinit();
+    const buffer = try allocator.alloc(u8, 512);
 
-    const TestStartupMessage = StartupMessageT(t.Stream);
-    try TestStartupMessage.write(allocator, &mock_stream, .{ .username = "james", .database = "doe", .application_name = "Ergo test", .startup_parameters = null });
+    var writer = Io.Writer.fixed(buffer);
+    var reader = Io.Reader.fixed(buffer);
 
-    var reader = Io.Reader.fixed(mock_stream.toString());
+    try StartupMessage.write(&writer, .{ .username = "james", .database = "doe", .application_name = "Ergo test", .startup_parameters = null });
+
     const startup_protocol_length = try reader.takeInt(u32, .big);
     const startup_protocol_version = try reader.takeInt(u32, .big);
     const startup_user_key = try reader.takeDelimiter(0);
@@ -443,13 +386,12 @@ test "StartupMessage: write" {
 test "SASLResponse: write" {
     const allocator = testing.allocator;
 
-    var mock_stream = try t.Stream.init(allocator, null);
-    defer mock_stream.deinit();
+    const buffer = try allocator.alloc(u8, 512);
 
-    const TestSASLResponse = SASLResponseT(t.Stream);
-    try TestSASLResponse.write(allocator, &mock_stream, "the response");
+    var writer = Io.Writer.fixed(buffer);
+    var reader = Io.Reader.fixed(buffer);
 
-    var reader = Io.Reader.fixed(mock_stream.toString());
+    try SASLResponse.write(allocator, &writer, "the response");
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);
@@ -464,13 +406,12 @@ test "SASLResponse: write" {
 test "SASLInitialResponse: write" {
     const allocator = testing.allocator;
 
-    var mock_stream = try t.Stream.init(allocator, null);
-    defer mock_stream.deinit();
+    const buffer = try allocator.alloc(u8, 512);
 
-    const TestSASLInitialResponse = SASLInitialResponseT(t.Stream);
-    try TestSASLInitialResponse.write(allocator, &mock_stream, "a sasl response", "SCRAM-SHA-256");
+    var writer = Io.Writer.fixed(buffer);
+    var reader = Io.Reader.fixed(buffer);
 
-    var reader = Io.Reader.fixed(mock_stream.toString());
+    try SASLInitialResponse.write(allocator, &writer, "a sasl response", "SCRAM-SHA-256");
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);
@@ -491,13 +432,12 @@ test "SASLInitialResponse: write" {
 test "Query: write" {
     const allocator = testing.allocator;
 
-    var mock_stream = try t.Stream.init(allocator, null);
-    defer mock_stream.deinit();
+    const buffer = try allocator.alloc(u8, 512);
 
-    const TestQuery = QueryT(t.Stream);
-    try TestQuery.write(allocator, &mock_stream, "select 1");
+    var writer = Io.Writer.fixed(buffer);
+    var reader = Io.Reader.fixed(buffer);
 
-    var reader = Io.Reader.fixed(mock_stream.toString());
+    try Query.write(allocator, &writer, "select 1");
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);
@@ -512,13 +452,12 @@ test "Query: write" {
 test "PasswordMessage: write" {
     const allocator = testing.allocator;
 
-    var mock_stream = try t.Stream.init(allocator, null);
-    defer mock_stream.deinit();
+    const buffer = try allocator.alloc(u8, 512);
 
-    const TestPasswordMessage = PasswordMessageT(t.Stream);
-    try TestPasswordMessage.write(allocator, &mock_stream, "gh@nim@");
+    var writer = Io.Writer.fixed(buffer);
+    var reader = Io.Reader.fixed(buffer);
 
-    var reader = Io.Reader.fixed(mock_stream.toString());
+    try PasswordMessage.write(allocator, &writer, "gh@nim@");
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);

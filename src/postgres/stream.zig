@@ -19,147 +19,164 @@ const TLS = ssl.TLS;
 const SSL = ssl.SSL;
 const SSL_CTX = ssl.SSL_CTX;
 
-const Conn = @import("conn.zig").Conn;
-const Reader = @import("reader.zig").Reader;
-const StartupMessage = @import("protocol.zig").StartupMessage;
+const protocol = @import("protocol.zig");
 
+pub const Stream = @This();
 
-pub const Stream = struct {
-    pub const Config = struct {
-        keepalive: bool = true,
-        keepalive_idle: ?u32 = 30,
-        keepalive_interval: ?u32 = 10,
-        keepalive_count: ?u32 = 3,
+pub const Config = struct {
+    keepalive: bool = true,
+    keepalive_idle: ?u32 = 30,
+    keepalive_interval: ?u32 = 10,
+    keepalive_count: ?u32 = 3,
+};
+
+io: Io,
+
+stream: Io.net.Stream,
+buffer: []u8,
+writer: net.Stream.Writer,
+
+ssl_ctx: ?SSL,
+
+pub const InitError = error{
+SSLNotSupportedByServer
+} || AttemptConnectionError || KeepaliveError || Allocator.Error || WriteAllError || ReadError || SSL.InitError;
+
+pub fn init(allocator: Allocator, io: Io, host: []const u8, port: ?u16, tls: TLS, config: Config) InitError!Stream {
+    const io_stream = try attemptConnection(io, host, port);
+    errdefer io_stream.close(io);
+
+    const is_unix = isUnix(host);
+
+    if (is_unix == false and config.keepalive == true) {
+        try setKeepalive(io_stream.socket.handle, .{
+            .keepalive_idle = config.keepalive_idle,
+            .keepalive_interval = config.keepalive_interval,
+            .keepalive_count = config.keepalive_count,
+        });
+    }
+
+    const buffer = try allocator.alloc(u8, 1028);
+    errdefer allocator.free(buffer);
+
+    var stream: Stream = .{
+        .ssl_ctx = null,
+        .stream = io_stream,
+        .buffer = buffer,
+        .writer = io_stream.writer(io, buffer),
+        .io = io,
     };
 
-    io: Io,
+    if (is_unix == false and tls != .off)  {
+        // PostgreSQL TLS starts off as a plain connection which we upgrade
+        try stream.writeAll(&.{ 0, 0, 0, 8, 4, 210, 22, 47 });
 
-    stream: Io.net.Stream,
-    buffer: []u8,
-    writer: *Io.Writer,
+        var buf = [1]u8{0};
+        _ = try stream.read(&buf);
 
-    ssl: ?SSL,
-
-    pub const InitError = error{
-    SSLNotSupportedByServer
-    } || AttemptConnectionError || KeepaliveError || Allocator.Error || WriteAllError || ReadError || SSL.InitError;
-
-    pub fn init(allocator: Allocator, io: Io, host: []const u8, port: ?u16, tls: TLS, config: Config) InitError!Stream {
-        const io_stream = try attemptConnection(io, host, port);
-        errdefer io_stream.close(io);
-
-        const is_unix = isUnix(host);
-
-        if (is_unix == false and config.keepalive == true) {
-            try setKeepalive(io_stream.socket.handle, .{
-                .keepalive_idle = config.keepalive_idle,
-                .keepalive_interval = config.keepalive_interval,
-                .keepalive_count = config.keepalive_count,
-            });
+        if (buf[0] != 'S') {
+            return InitError.SSLNotSupportedByServer;
         }
 
-        const buffer = try allocator.alloc(u8, 1028);
-        errdefer allocator.free(buffer);
-        
-        var writer = io_stream.writer(io, buffer);
-        const w = &writer.interface; 
-
-        var stream: Stream = .{
-            .ssl = null,
-            .stream = io_stream,
-            .buffer = buffer,
-            .writer = w,
-            .io = io,
-        };
-
-        if (is_unix == false and tls != .off)  {
-            // PostgreSQL TLS starts off as a plain connection which we upgrade
-            try stream.writeAll(&.{ 0, 0, 0, 8, 4, 210, 22, 47 });
-            var buf = [1]u8{0};
-            _ = try stream.read(&buf);
-            if (buf[0] != 'S') {
-                return InitError.SSLNotSupportedByServer;
-            }
-
-            stream.ssl = try SSL.init(
-                allocator,
-                host,
-                tls,
-                io_stream.socket.handle
-            );
-        }
-
-        return stream;
+        stream.ssl_ctx = try SSL.init(
+        allocator,
+        host,
+        tls,
+        io_stream.socket.handle
+    );
     }
 
-    pub fn deinit(self: *@This(), allocator: Allocator) void {
-        if (self.ssl) |*s| {
-            s.deinit();
-        }
-        self.stream.close(self.io);
-        allocator.free(self.buffer);
+    return stream;
+}
+
+pub fn deinit(s: *Stream, allocator: Allocator) void {
+    if (s.ssl_ctx) |*ssl_ctx| {
+        ssl_ctx.deinit();
     }
+    s.stream.close(s.io);
+    allocator.free(s.buffer);
+}
 
-    pub fn shutdown(self: *const @This(), how: ShutdownHow) !void {
-        return socketShutdown(self.stream.socket.handle, how);
-    }
+const ShutdownHow = enum { recv, send, both };
 
-    pub const WriteAllError = SSL.WriteError || Io.Writer.Error;
-
-    pub fn writeAll(self: *@This(), data: []const u8) WriteAllError!void {
-        if (self.ssl) |*s| {
-            return s.write(data);
-        }
-
-        try self.writer.writeAll(data);
-        // todo: seperate flush (KSWA)
-        try self.writer.flush();
-    }
-
-    pub const ReadError = SSL.ReadError || net.Stream.Reader.Error;
-
-    pub fn read(self: *Stream, buf: []u8) ReadError!usize {
-        if (self.ssl) |*s| {
-            return s.read(buf);
-        }
-
-        var vecs: [1][]u8 = .{buf};
-        const n = try self.stream.read(self.io, &vecs);
-
-        if (n == 0 and buf.len != 0)
-        return ReadError.EndOfStream;
-
-        return n;
-    }
-
-    pub const ReadWithTimeoutError = error{
-    Timeout,
-    UnexpectedPollEvent,
-    } || ReadError;
-
-    // todo: redo with async select (kevin)
-    pub fn readWithTimeout(self: *@This(), buffer: []u8, timeout_ms: i32) ReadWithTimeoutError!usize {
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = self.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
-        };
-
-        const ready_count = try posix.poll(&fds, timeout_ms);
-
-        if (ready_count == 0) {
-            return ReadWithTimeoutError.Timeout;
-        }
-
-        if ((fds[0].revents & posix.POLL.IN) != 0) {
-            return self.read(buffer);
-        }
-
-        return ReadWithTimeoutError.UnexpectedPollEvent;
-    }
+pub const ShutdownError = error{
+SocketNotConnected,
+SystemResources,
+Unexpected,
 };
+
+pub fn shutdown(s: *const Stream, how: ShutdownHow) ShutdownError!void {
+    const rc = posix.system.shutdown(s.stream.socket.handle, switch (how) {
+        .recv => posix.system.SHUT.RD,
+        .send => posix.system.SHUT.WR,
+        .both => posix.system.SHUT.RDWR,
+    });
+    switch (posix.errno(rc)) {
+        .SUCCESS => return,
+        .BADF => unreachable,
+        .INVAL => unreachable,
+        .NOTCONN => return ShutdownError.SocketNotConnected,
+        .NOTSOCK => unreachable,
+        .NOBUFS => return ShutdownError.SystemResources,
+        else => return ShutdownError.Unexpected,
+    }
+}
+
+pub const WriteAllError = SSL.WriteError || Io.Writer.Error;
+
+pub fn writeAll(s: *Stream, data: []const u8) WriteAllError!void {
+    if (s.ssl_ctx) |*ssl_ctx| {
+        return ssl_ctx.write(data);
+    }
+
+    try s.writer.interface.writeAll(data);
+    // todo: seperate flush (KSWA)
+    try s.writer.interface.flush();
+}
+
+pub const ReadError = SSL.ReadError || net.Stream.Reader.Error;
+
+pub fn read(s: *Stream, buf: []u8) ReadError!usize {
+    if (s.ssl_ctx) |*ssl_ctx| {
+        return ssl_ctx.read(buf);
+    }
+
+    var vecs: [1][]u8 = .{buf};
+    const n = try s.stream.read(s.io, &vecs);
+
+    if (n == 0 and buf.len != 0)
+    return ReadError.EndOfStream;
+
+    return n;
+}
+
+pub const ReadWithTimeoutError = error{
+Timeout,
+UnexpectedPollEvent,
+} || ReadError;
+
+// todo: redo with async select (kevin)
+pub fn readWithTimeout(s: *Stream, buffer: []u8, timeout_ms: i32) ReadWithTimeoutError!usize {
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = s.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+
+    const ready_count = try posix.poll(&fds, timeout_ms);
+
+    if (ready_count == 0) {
+        return ReadWithTimeoutError.Timeout;
+    }
+
+    if ((fds[0].revents & posix.POLL.IN) != 0) {
+        return s.read(buffer);
+    }
+
+    return ReadWithTimeoutError.UnexpectedPollEvent;
+}
 
 pub const KeepaliveError = posix.SetSockOptError;
 
-fn setKeepalive(handle: posix.socket_t, opts: Stream.Config) KeepaliveError!void {
+fn setKeepalive(handle: posix.socket_t, opts: Config) KeepaliveError!void {
     const on: c_int = 1;
     try posix.setsockopt(handle, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&on));
 
@@ -194,35 +211,10 @@ fn setKeepalive(handle: posix.socket_t, opts: Stream.Config) KeepaliveError!void
     }
 }
 
-const ShutdownHow = enum { recv, send, both };
-
-pub const SocketShutdownError = error{
-SocketNotConnected,
-SystemResources,
-Unexpected,
-};
-
-fn socketShutdown(sock: posix.socket_t, how: ShutdownHow) SocketShutdownError!void {
-    const rc = posix.system.shutdown(sock, switch (how) {
-        .recv => posix.system.SHUT.RD,
-        .send => posix.system.SHUT.WR,
-        .both => posix.system.SHUT.RDWR,
-    });
-    switch (posix.errno(rc)) {
-        .SUCCESS => return,
-        .BADF => unreachable,
-        .INVAL => unreachable,
-        .NOTCONN => return SocketShutdownError.SocketNotConnected,
-        .NOTSOCK => unreachable,
-        .NOBUFS => return SocketShutdownError.SystemResources,
-        else => return SocketShutdownError.Unexpected,
-    }
-}
-
-pub fn sendTerminate(stream: *Stream, io: Io) void {
+pub fn sendTerminate(s: *Stream, io: Io) void {
     const prev = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(prev);
-    stream.writeAll(&.{ 'X', 0, 0, 0, 4 }) catch {};
+    s.writeAll(&.{ 'X', 0, 0, 0, 4 }) catch {};
 }
 
 pub const AttemptConnectionError = error{
@@ -268,7 +260,7 @@ test "stream: connect to localhost" {
 
     var buf: [4096]u8 = undefined;
 
-    try StartupMessage.write(allocator, &stream, .{
+    try protocol.StartupMessage.write(allocator, &stream, .{
         .username = "postgres",
         .database = "db",
         .application_name = "Ergo test",
@@ -305,7 +297,7 @@ test "stream: connect to socket" {
 
     var buf: [4096]u8 = undefined;
 
-    try StartupMessage.write(allocator, &stream, .{
+    try protocol.StartupMessage.write(allocator, &stream, .{
         .username = "postgres",
         .database = "db",
         .application_name = "Ergo test",

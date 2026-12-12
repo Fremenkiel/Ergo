@@ -65,6 +65,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Main
     const exe = b.addExecutable(.{
         .name = "ergo",
         .root_module = b.createModule(.{

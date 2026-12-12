@@ -42,6 +42,9 @@ config: Config,
 
 stream: ?Stream,
 
+read_buffer: [8192]u8 = undefined,
+write_buffer: [8192]u8 = undefined,
+
 reader: Reader = undefined,
 writer: Writer = undefined,
 
@@ -124,8 +127,11 @@ pub fn connect(c: *Client) ConnectError!void {
         .keepalive_count = c.config.keepalive_count,
     });
 
-    c.reader = .init(&c.stream);
-    c.writer = .init(&c.stream);
+    var stream_reader = c.stream.reader(&c.read_buffer);
+    var stream_writer = c.stream.writer(&c.write_buffer);
+
+    c.reader = .init(&stream_reader.interface);
+    c.writer = .init(&stream_writer.interface);
 
     try protocol.ClientHello.write(c.writer.?, c.config);
     c.server_info = try protocol.ServerInfo.read(c.allocator, c.reader.?);

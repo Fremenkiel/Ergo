@@ -23,11 +23,7 @@ pub const Config = struct {
 };
 
 io: Io,
-
 stream: net.Stream,
-buffer: []u8,
-writer: *Io.Writer,
-
 ssl_ctx: ?SSL,
 
 pub const InitError = error{
@@ -48,29 +44,29 @@ pub fn init(allocator: Allocator, io: Io, host: []const u8, port: u16, tls: TLS,
         });
     }
 
-    const buffer = try allocator.alloc(u8, 1028);
+    const buffer = try allocator.alloc(u8, 1024);
     errdefer allocator.free(buffer);
 
-    var writer = io_stream.writer(io, buffer);
-    const w = &writer.interface; 
-
     var stream: Stream = .{
-        .ssl = null,
+        .ssl_ctx = null,
         .stream = io_stream,
         .buffer = buffer,
-        .writer = w,
+        .writer = io_stream.writer(io, buffer),
         .io = io,
     };
 
     if (is_unix == false and tls != .off)  {
         try stream.writeAll(&.{ 0, 0, 0, 8, 4, 210, 22, 47 });
+        try stream.flush();
+
         var buf = [1]u8{0};
         _ = try stream.read(&buf);
+
         if (buf[0] != 'S') {
             return InitError.SSLNotSupportedByServer;
         }
 
-        stream.ssl = try SSL.init(
+        stream.ssl_ctx = try SSL.init(
         allocator,
         host,
         tls,
@@ -82,7 +78,7 @@ pub fn init(allocator: Allocator, io: Io, host: []const u8, port: u16, tls: TLS,
 }
 
 pub fn deinit(self: *Stream, allocator: Allocator) void {
-    if (self.ssl) |*s| {
+    if (self.ssl_ctx) |*s| {
         s.deinit();
     }
     self.stream.close(self.io);
@@ -91,34 +87,39 @@ pub fn deinit(self: *Stream, allocator: Allocator) void {
 
 pub const WriteAllError = SSL.WriteError || Io.Writer.Error;
 
-pub fn writeAll(self: *@This(), data: []const u8) WriteAllError!void {
-    if (self.ssl) |*s| {
-        return s.write(data);
+pub fn writeAll(s: *Stream, data: []const u8) WriteAllError!void {
+    if (data.len == 0) return;
+
+    if (s.ssl_ctx) |*ssl_ctx| {
+        return ssl_ctx.write(data);
     }
 
-    try self.writer.writeAll(data);
+    var w = s.stream.writer(s.io, &.{});
+
+    try w.interface.writeAll(data);
 }
 
 pub const FlushError = Io.Writer.Error;
 
 pub fn flush(self: *@This()) FlushError!void {
-    if (!self.ssl) return;
+    if (!self.ssl_ctx) return;
 
-    try self.writer.flush();
+    try self.writer.interface.flush();
 }
 
 pub const ReadError = SSL.ReadError || net.Stream.Reader.Error;
 
 pub fn read(self: *Stream, buf: []u8) ReadError!usize {
-    if (self.ssl) |*s| {
-        return s.read(buf);
-    }
+    if (buf.len == 0) return 0;
 
-    var vecs: [1][]u8 = .{buf};
-    const n = try self.stream.read(self.io, &vecs);
+    const n = if (self.ssl_ctx) |*s|
+        try s.read(buf)
+    else blk: {
+        var vecs: [1][]u8 = .{buf};
+        break :blk try self.stream.read(self.io, &vecs);
+    };
 
-    if (n == 0 and buf.len != 0)
-    return ReadError.EndOfStream;
+    if (n == 0) return error.EndOfStream;
 
     return n;
 }
@@ -132,12 +133,12 @@ pub fn attemptConnection(io: Io, host: []const u8, port: u16) AttemptConnectionE
         if (comptime net.has_unix_sockets == false or std.posix.AF == void) {
             return AttemptConnectionError.UnixPathNotSupported;
         }
-        const addr: UnixAddress = try .init(host);
+        const addr: UnixAddress = try .init(mem.trimStart(u8, host, "unix://"));
         return addr.connect(io);
     }
 
     const hostname: HostName = try .init(host);
-    return hostname.connect(io, port.?, .{ .mode = .stream });
+    return hostname.connect(io, port, .{ .mode = .stream });
 }
 
 fn isUnix(host: []const u8) bool {
@@ -167,7 +168,7 @@ fn setKeepalive(handle: posix.socket_t, opts: Config) SetKeepaliveError!void {
             null;
         if (optname) |name| {
             const v: c_int = @intCast(idle);
-            try posix.setsockopt(handle, level, name, std.mem.asBytes(&v)) catch {};
+            posix.setsockopt(handle, level, name, std.mem.asBytes(&v)) catch {};
         }
     }
 
@@ -185,3 +186,116 @@ fn setKeepalive(handle: posix.socket_t, opts: Config) SetKeepaliveError!void {
         }
     }
 }
+
+pub fn reader(self: *Stream, buf: []u8) Reader {
+    return .{
+        .stream = self,
+        .interface = .{
+            .vtable = &Reader.vtable,
+            .buffer = buf,
+            .seek = 0,
+            .end = 0,
+        },
+    };
+}
+pub const Reader = struct {
+    stream: *Stream,
+    interface: Io.Reader,
+    err: ?ReadError = null,
+
+    const vtable: Io.Reader.VTable = .{
+        .stream = streamFn,
+    };
+
+    fn streamFn(
+        r: *Io.Reader,
+        w: *Io.Writer,
+        limit: Io.Limit,
+    ) Io.Reader.StreamError!usize {
+        if (limit == .nothing) return 0;
+
+        const self: *Reader = @alignCast(
+            @fieldParentPtr("interface", r),
+        );
+
+        const dest = limit.slice(
+            try w.writableSliceGreedy(1),
+        );
+
+        const n = self.stream.read(dest) catch |err| switch (err) {
+            error.EndOfStream => return error.EndOfStream,
+            else => {
+                self.err = err;
+                return error.ReadFailed;
+            },
+        };
+
+        if (n == 0) return error.EndOfStream;
+
+        w.advance(n);
+
+        return n;
+    }
+};
+
+pub fn writer(self: *Stream, buf: []u8) Writer {
+    return .{
+        .stream = self,
+        .interface = .{
+            .vtable = &Writer.vtable,
+            .buffer = buf,
+            .end = 0,
+        },
+    };
+}
+
+pub const Writer = struct {
+    stream: *Stream,
+    interface: Io.Writer,
+    err: ?WriteAllError = null,
+
+    const vtable: Io.Writer.VTable = .{
+        .drain = drain,
+    };
+
+    fn drain(
+        w: *Io.Writer,
+        data: []const []const u8,
+        splat: usize,
+    ) Io.Writer.Error!usize {
+        const self: *Writer = @alignCast(
+            @fieldParentPtr("interface", w),
+        );
+
+        try self.writeAll(w.buffered());
+        w.end = 0;
+
+        var written: usize = 0;
+
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.writeAll(bytes);
+            written += bytes.len;
+        }
+
+        const last = data[data.len - 1];
+
+        for (0..splat) |_| {
+            try self.writeAll(last);
+            written += last.len;
+        }
+
+        return written;
+    }
+
+    fn writeAll(
+        self: *Writer,
+        bytes: []const u8,
+    ) Io.Writer.Error!void {
+        if (bytes.len == 0) return;
+
+        self.stream.writeAll(bytes) catch |err| {
+            self.err = err;
+            return error.WriteFailed;
+        };
+    }
+};

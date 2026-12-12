@@ -5,7 +5,6 @@ const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 
-const compression = @import("compression.zig");
 const packet = @import("packet.zig");
 
 const Reader = @import("Reader.zig");

@@ -13,26 +13,21 @@ const phantom = @import("phantom");
 
 const packet = @import("packet.zig");
 const Stream = @import("stream.zig").Stream;
-const t = @import("t.zig");
 const types = @import("types.zig");
 
 const Conn = @import("conn.zig").Conn;
-const Error = @import("error.zig").Error;
-
-// to everyone else, this is our reader
-pub const Reader = ReaderT(Stream);
 
 const default_timeout_ms: i32 = 1_000;
 
-pub const Message = struct {
-    type: u8,
-    data: []const u8,
-    len: u32,
-};
-
 // generic just for testing within this file
-fn ReaderT(comptime T: type) type {
+fn Reader(comptime T: type) type {
     return struct {
+        pub const Message = struct {
+            type: u8,
+            data: []const u8,
+            len: u32,
+        };
+
         // Whether or not we've put a timeout on the request. This helps avoid
         // system calls when no timeout is set.
         timeout_ms: i32 = default_timeout_ms,
@@ -60,8 +55,8 @@ fn ReaderT(comptime T: type) type {
 
         pub const InitError = Allocator.Error;
 
-        pub fn init(allocator: Allocator, size: usize, conn_stream: T) InitError!@This() {
-            const static = try allocator.alloc(u8, size);
+        pub fn init(allocator: Allocator, conn_stream: T) InitError!@This() {
+            const static = try allocator.alloc(u8, 4096);
             return .{
                 .buf = static,
                 .stream = conn_stream,
@@ -173,17 +168,17 @@ fn ReaderT(comptime T: type) type {
             self.timeout_ms = default_timeout_ms;
         }
 
-        pub const NextError = ReadError;
+        pub const NextError = Error;
 
         pub fn next(self: *@This()) NextError!Message {
             return self.buffered(self.pos, false) orelse self.read(false);
         }
 
-        pub const ReadError = error{
+        pub const Error = error{
         Closed
         } || Stream.ReadWithTimeoutError || Allocator.Error;
 
-        fn read(self: *@This(), error_peek: bool) ReadError!Message {
+        fn read(self: *@This(), error_peek: bool) Error!Message {
             // Every PG message has 1 type byte followed by a 4 byte length prefix.
             // Since the length prefix includes itself (but not the type byte) the
             // minimum possible length is 4. We use 0 to denote "unknown".
@@ -241,7 +236,7 @@ fn ReaderT(comptime T: type) type {
 
                 const n = try self.stream.readWithTimeout(buf[pos..], self.timeout_ms);
                 if (n == 0) {
-                    return ReadError.Closed;
+                    return Error.Closed;
                 }
                 pos += n;
                 if (self.buffered(pos, error_peek)) |msg| {
@@ -302,7 +297,7 @@ fn ReaderT(comptime T: type) type {
 test "Reader: next" {
     const allocator = testing.allocator;
 
-    const R = ReaderT(*t.Stream);
+    const R = Reader(*t.Stream);
     var s = try t.Stream.init(allocator, null);
     defer s.deinit();
 
@@ -441,7 +436,7 @@ test "Reader: fuzz" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    const R = ReaderT(*t.Stream);
+    const R = Reader(*t.Stream);
 
     var r = t.getRandom(io);
     const random = r.random();
@@ -527,7 +522,7 @@ test "Reader: fuzz" {
 test "Reader: dynamic" {
     const allocator = testing.allocator;
 
-    const R = ReaderT(*t.Stream);
+    const R = Reader(*t.Stream);
     var s = try t.Stream.init(allocator, null);
     defer s.deinit();
 
@@ -579,7 +574,7 @@ test "Reader: dynamic" {
 test "Reader: start/endFlow basic" {
     const allocator = testing.allocator;
 
-    const R = ReaderT(*t.Stream);
+    const R = Reader(*t.Stream);
     var s = try t.Stream.init(allocator, null);
     defer s.deinit();
 
@@ -610,7 +605,7 @@ test "Reader: start/endFlow basic" {
 test "Reader: start/endFlow overread into static" {
     const allocator = testing.allocator;
 
-    const R = ReaderT(*t.Stream);
+    const R = Reader(*t.Stream);
     var s = try t.Stream.init(allocator, null);
     defer s.deinit();
 
@@ -647,7 +642,7 @@ test "Reader: start/endFlow overread into static" {
 test "Reader: start/endFlow large overread" {
     const allocator = testing.allocator;
 
-    const R = ReaderT(*t.Stream);
+    const R = Reader(*t.Stream);
     var s = try t.Stream.init(allocator, 8192);
     defer s.deinit();
 
@@ -691,7 +686,7 @@ test "Reader: start/endFlow large overread" {
 test "Reader: start/endFlow large overread with flow-specific allocator" {
     const allocator = testing.allocator;
 
-    const R = ReaderT(*t.Stream);
+    const R = Reader(*t.Stream);
     var s = try t.Stream.init(allocator, null);
     defer s.deinit();
 
@@ -728,7 +723,7 @@ test "Reader: start/endFlow large overread with flow-specific allocator" {
 test "Reader: startFlow with dynamic allocation into deinit " {
     const allocator = testing.allocator;
 
-    const R = ReaderT(*t.Stream);
+    const R = Reader(*t.Stream);
     var s = try t.Stream.init(allocator, null);
     defer s.deinit();
 
@@ -759,7 +754,7 @@ test "Reader: read with timeout" {
     const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
     defer allocator.free(socket);
 
-    const R = ReaderT(*Stream);
+    const R = Reader(*Stream);
 
     var conn_stream = try Stream.init(allocator, io, .{ .port = null, .host = socket, .tls = .off });
     defer allocator.free(conn_stream.buffer);

@@ -3,76 +3,76 @@ const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
 
-pub const Error = struct {
-    code: []const u8,
-    message: []const u8,
-    severity: []const u8,
+pub const Error = @This();
 
-    column: ?[]const u8 = null,
-    constraint: ?[]const u8 = null,
-    data_type_name: ?[]const u8 = null,
-    detail: ?[]const u8 = null,
-    file: ?[]const u8 = null,
-    hint: ?[]const u8 = null,
-    internal_position: ?[]const u8 = null,
-    internal_query: ?[]const u8 = null,
-    line: ?[]const u8 = null,
-    position: ?[]const u8 = null,
-    routine: ?[]const u8 = null,
-    schema: ?[]const u8 = null,
-    severity2: ?[]const u8 = null,
-    table: ?[]const u8 = null,
-    where: ?[]const u8 = null,
-    
-    pub fn init(data: []const u8) Error {
-        var err = Error{
-            .code = "",
-            .message = "",
-            .severity = "",
+code: []const u8,
+message: []const u8,
+severity: []const u8,
+
+column: ?[]const u8 = null,
+constraint: ?[]const u8 = null,
+data_type_name: ?[]const u8 = null,
+detail: ?[]const u8 = null,
+file: ?[]const u8 = null,
+hint: ?[]const u8 = null,
+internal_position: ?[]const u8 = null,
+internal_query: ?[]const u8 = null,
+line: ?[]const u8 = null,
+position: ?[]const u8 = null,
+routine: ?[]const u8 = null,
+schema: ?[]const u8 = null,
+severity2: ?[]const u8 = null,
+table: ?[]const u8 = null,
+where: ?[]const u8 = null,
+
+pub fn init(data: []const u8) Error {
+    var err = Error{
+        .code = "",
+        .message = "",
+        .severity = "",
+    };
+
+    var pos: usize = 0;
+    while (pos < data.len) {
+        const value_end = std.mem.indexOfScalarPos(u8, data, pos + 1, 0) orelse {
+            // TODO: should not happen
+            break;
         };
 
-        var pos: usize = 0;
-        while (pos < data.len) {
-            const value_end = std.mem.indexOfScalarPos(u8, data, pos + 1, 0) orelse {
-                // TODO: should not happen
-                break;
-            };
+        const value = data[pos + 1 .. value_end];
 
-            const value = data[pos + 1 .. value_end];
+        std.log.debug("marker: {x}, val: {s}", .{ data[pos], value});
 
-            std.log.debug("marker: {x}, val: {s}", .{ data[pos], value});
-
-            switch (data[pos]) {
-                'S' => err.severity = value,
-                'V' => err.severity2 = value,
-                'C' => err.code = value,
-                'M' => err.message = value,
-                'D' => err.detail = value,
-                'H' => err.hint = value,
-                'P' => err.position = value,
-                'p' => err.internal_position = value,
-                'q' => err.internal_query = value,
-                'W' => err.where = value,
-                's' => err.schema = value,
-                't' => err.table = value,
-                'c' => err.column = value,
-                'd' => err.data_type_name = value,
-                'n' => err.constraint = value,
-                'F' => err.file = value,
-                'L' => err.line = value,
-                'R' => err.routine = value,
-                else => unreachable,
-            }
-            pos = value_end + 1;
+        switch (data[pos]) {
+            'S' => err.severity = value,
+            'V' => err.severity2 = value,
+            'C' => err.code = value,
+            'M' => err.message = value,
+            'D' => err.detail = value,
+            'H' => err.hint = value,
+            'P' => err.position = value,
+            'p' => err.internal_position = value,
+            'q' => err.internal_query = value,
+            'W' => err.where = value,
+            's' => err.schema = value,
+            't' => err.table = value,
+            'c' => err.column = value,
+            'd' => err.data_type_name = value,
+            'n' => err.constraint = value,
+            'F' => err.file = value,
+            'L' => err.line = value,
+            'R' => err.routine = value,
+            else => unreachable,
         }
-
-        return err;
+        pos = value_end + 1;
     }
 
-    pub fn isUnique(self: *@This()) bool {
-        return std.mem.eql(u8, self.code, "23505");
-    }
-};
+    return err;
+}
+
+pub fn isUnique(self: *@This()) bool {
+    return std.mem.eql(u8, self.code, "23505");
+}
 
 test "Error: parse" {
     const allocator = testing.allocator;

@@ -4,7 +4,6 @@ const Allocator = mem.Allocator;
 const ArrayList = std.ArrayList;
 const StringHashMap = std.StringHashMap;
 
-const block = @import("block.zig");
 const types = @import("types.zig");
 const protocol = @import("protocol.zig");
 const packet = @import("packet.zig");

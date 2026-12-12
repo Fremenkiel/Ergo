@@ -56,7 +56,7 @@ const phantom = @import("phantom");
 const TestProcess = @import("testing/test_process.zig").TestProcess;
 
 test "test:main:beforeAll" {
-    // testing.refAllDecls(@This());
+    testing.refAllDecls(@This());
 }
 
 test "main: ensure correct shutdown" {
