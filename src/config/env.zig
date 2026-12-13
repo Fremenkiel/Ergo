@@ -72,8 +72,11 @@ map: *Environ.Map,
         if (target.clickhouse.password.len > 0) allocator.free(target.clickhouse.password);
         target.clickhouse.password = try allocator.dupe(u8, p);
     }
-    if (try getEnv(bool, map, "ERGO_CLICKHOUSE_SECURE")) |s| {
-        target.clickhouse.secure = s;
+    if (try getEnv([]const u8, map, "ERGO_CLICKHOUSE_SSLMODE_TYPE")) |t| {
+        if (target.clickhouse.sslmode == .verify_full and target.clickhouse.sslmode.verify_full != null) allocator.free(target.clickhouse.sslmode.verify_full.?);
+        const path = if (try getEnv([]const u8, map, "ERGO_POSTGRES_SSLMODE_PATH")) |path| try allocator.dupe(u8, path) else null;
+
+        target.clickhouse.sslmode = try ssl.TLS.init(t, path);
     }
 
     if (try getEnv(u16, map, "ERGO_REPLICATION_BATCH_SIZE")) |b| {
@@ -134,7 +137,7 @@ test "apply env: ensure correct set" {
         try environ_map.put("ERGO_CLICKHOUSE_DATABASE", "db");
         try environ_map.put("ERGO_CLICKHOUSE_USER", "default");
         try environ_map.put("ERGO_CLICKHOUSE_PASSWORD", "clickhouse");
-        try environ_map.put("ERGO_CLICKHOUSE_SECURE", "true");
+        try environ_map.put("ERGO_CLICKHOUSE_SSLMODE_TYPE", "require");
 
         try environ_map.put("ERGO_REPLICATION_BATCH_SIZE", "500");
         try environ_map.put("ERGO_REPLICATION_FLUSH_INTERVAL_MS", "360");
@@ -160,7 +163,7 @@ test "apply env: ensure correct set" {
         try testing.expectEqualSlices(u8, "db", config.clickhouse.database);
         try testing.expectEqualSlices(u8, "default", config.clickhouse.user);
         try testing.expectEqualSlices(u8, "clickhouse", config.clickhouse.password);
-        try testing.expectEqual(true, config.clickhouse.secure);
+        try testing.expect(config.clickhouse.sslmode == .require);
 
         try testing.expectEqual(500, config.replication.batch_size);
         try testing.expectEqual(360, config.replication.flush_interval_ms);

@@ -7,17 +7,14 @@ const testing = std.testing;
 
 const root = @import("root.zig");
 
-const Stream = @import("stream.zig").Stream;
+const Stream = @import("Stream.zig");
+const Writer = @import("Writer.zig");
 
 const user_key = "user";
 const database_key = "database";
 const application_name_key = "application_name";
 const replication_key = "replication";
 const replication_value = "database";
-
-fn assert(check: bool, err: anyerror) !void {
-    if (!check) return err;
-}
 
 pub const ProtocolError = error{
 InvalidData,
@@ -31,12 +28,12 @@ pub const StartupMessage = struct {
     const startup_message_protocol: []const u8 = &[_]u8{ 0, 3, 0, 0 };
 
     pub fn write(
-    writer: *Io.Writer,
+    writer: *Writer,
     username: []const u8,
     database: []const u8,
     application_name: []const u8,
     startup_parameters: ?std.hash_map.StringHashMap([]const u8)
-    ) Io.Writer.Error!void {
+    ) Writer.Error!void {
         var payload_len: u64 = 4 + 1; // len + end zero
         payload_len += startup_message_protocol.len;
         payload_len += user_key.len + username.len + 2;
@@ -92,9 +89,9 @@ pub const StartupMessage = struct {
 };
 
 pub const SASLResponse = struct {
-    pub const Error = ProtocolError || Io.Writer.Error;
+    pub const Error = ProtocolError || Writer.Error;
 
-    pub fn write(writer: *Io.Writer, data: []const u8) Error!void {
+    pub fn write(writer: *Writer, data: []const u8) Error!void {
         // 4 +   N
         // len + $data
         const payload_len = 4 + data.len;
@@ -115,9 +112,9 @@ pub const SASLResponse = struct {
 pub const SASLInitialResponse = struct {
     pub const Error = error{
     InvalidWrite
-} || ProtocolError || Io.Writer.Error;
+    } || ProtocolError || Writer.Error;
 
-    pub fn write(writer: *Io.Writer, response: []const u8, mechanism: []const u8) Error!void {
+    pub fn write(writer: *Writer, response: []const u8, mechanism: []const u8) Error!void {
         // 4 +   M          + 1 + 4             + R
         // len + $mechanism + 0 + $response.len + $response
         const payload_len = 9 + mechanism.len + response.len;
@@ -146,9 +143,9 @@ pub const SASLInitialResponse = struct {
 };
 
 pub const Query = struct {
-    pub const Error = ProtocolError || Io.Writer.Error;
+    pub const Error = ProtocolError || Writer.Error;
 
-    pub fn write(writer: *Io.Writer, sql: []const u8) Error!void {
+    pub fn write(writer: *Writer, sql: []const u8) Error!void {
         if (sql.len <= 0) return ProtocolError.InvalidData;
 
         // 4   + S    + 1
@@ -174,9 +171,9 @@ pub const Query = struct {
 };
 
 pub const PasswordMessage = struct {
-    pub const Error = ProtocolError || Io.Writer.Error;
+    pub const Error = ProtocolError || Writer.Error;
 
-    pub fn write(writer: *Io.Writer, password: []const u8) Error!void {
+    pub fn write(writer: *Writer, password: []const u8) Error!void {
         // +4 since the payload length includes the length itself
         // +1 for null terminated string
         const payload_len = password.len + 5;
@@ -200,14 +197,78 @@ pub const PasswordMessage = struct {
 };
 
 const CopyDone = struct {
-    pub const Error = Io.Writer.Error;
+    pub const Error = Writer.Error;
 
-    pub fn write(writer: *Io.Writer) Error!void {
+    pub fn write(writer: *Writer) Error!void {
         var len_buf: [4]u8 = undefined;
         mem.writeInt(i32, &len_buf, 4, .big);
 
         try writer.writeAll("c");
         try writer.writeAll(&len_buf);
+        try writer.flush();
+    }
+};
+
+pub const StartReplication = struct {
+    pub const Error = Stream.WriteAllError;
+
+    const query_start = "START_REPLICATION SLOT ";
+    const qurey_mid = " LOGICAL 0/0 (proto_version '1', publication_names '";
+    const query_end = "', messages 'true');";
+
+    pub fn write(writer: *Writer, wal: []const u8, publication: []const u8) Error!void {
+        const msg_len: u32 = @as(u32, @intCast(query_start.len + wal.len + qurey_mid.len + publication.len + query_end.len)) + 4 + 1;
+
+        try writer.writeByte('Q');
+        try writer.writeInt(u32, msg_len, .big);
+        try writer.writeAll(query_start);
+        try writer.writeAll(wal);
+        try writer.writeAll(qurey_mid);
+        try writer.writeAll(publication);
+        try writer.writeAll(query_end);
+        try writer.writeByte(0);
+
+        try writer.flush();
+    }
+};
+
+pub const EndReplication = struct {
+    pub const Error = Writer.Error;
+
+    const query_start = "DROP_REPLICATION SLOT ";
+    const query_end = ";";
+
+    pub fn write(writer: *Writer, wal: []const u8) Error!void {
+
+        const msg_len: u32 = @as(u32, @intCast(query_start.len + wal.len + query_end.len)) + 4 + 1;
+
+        try writer.writeByte('Q');
+        try writer.writeInt(u32, msg_len, .big);
+        try writer.writeAll(query_start);
+        try writer.writeAll(wal);
+        try writer.writeAll(query_end);
+        try writer.writeByte(0);
+
+        try writer.flush();
+    }
+};
+
+pub const StandbyStatusUpdate = struct {
+    pub const Error = Writer.Error;
+
+    pub fn write(writer: *Writer, last_lsn: u64, server_timestamp: i64) Error!void {
+        try writer.writeByte('d');
+        try writer.writeInt(u32, 34 + 4, .big);
+
+        try writer.writeByte('r');
+        try writer.writeInt(u64, last_lsn, .big); // received
+        try writer.writeInt(u64, last_lsn, .big); // flushed
+        try writer.writeInt(u64, last_lsn, .big); // applied
+
+        // Echo the server's timestamp to avoid needing OS clock functions
+        try writer.writeInt(u64, server_timestamp, .big);
+        try writer.writeByte(0); // reply requested
+        
         try writer.flush();
     }
 };
@@ -336,7 +397,7 @@ pub const AuthenticationSASLContinue = struct {
 
 pub const ReadOptionalStringError = ProtocolError;
 
-pub fn readOptionalString(reader: *Io.Reader) ReadOptionalStringError!?[]const u8 {
+fn readOptionalString(reader: *Io.Reader) ReadOptionalStringError!?[]const u8 {
     if (reader.bufferedLen() == 0) return null;
 
     const value = reader.takeDelimiter(0) catch {

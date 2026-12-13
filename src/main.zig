@@ -104,7 +104,7 @@ test "main: ensure correct shutdown" {
     defer pg_env.deinit();
     try pg_env.put("PGPASSWORD", "postgres");
 
-    const pg_assert_query = try std.fmt.allocPrint(allocator, "SELECT * FROM pg_stat_activity WHERE datname = '{s}' AND application_name = '{s}';", .{db_name, ergo.application_name});
+    const pg_assert_query = try allocator.print("SELECT * FROM pg_stat_activity WHERE datname = '{s}' AND application_name = '{s}';", .{db_name, ergo.application_name});
     defer allocator.free(pg_assert_query);
 
     var pg_assert_argv = [_][]const u8{ 

@@ -18,13 +18,11 @@ map_keys: std.ArrayList(u8) = .empty,
 offset_count: u64 = 0,
 data: std.ArrayList(u8) = .empty,
 
-pub const Error = types.ClickHouseType.Error;
-
-pub fn init(allocator: Allocator, name: []const u8, type_str: []const u8) Error!Column {
+pub fn init(allocator: Allocator, name: []const u8, comptime type_str: []const u8, type_definition: types.ClickHouseType) Column {
     return .{
         .name = name,
         .type_name = type_str,
-        .type = try types.ClickHouseType.fromStr(type_str),
+        .type = type_definition,
         .lc_keys = StringHashMap(u16).init(allocator)
     };
 }

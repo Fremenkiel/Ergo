@@ -10,12 +10,11 @@ const postgres = @import("postgres/root.zig");
 const test_hooks = @import("test_hooks.zig");
 const clickhouse = @import("clickhouse/root.zig");
 
-const ConnectionManager = @import("ConnectionManager.zig").ConnectionManager;
+const ConnectionManager = @import("ConnectionManager.zig");
 const Transaction = @import("Transaction.zig");
 
 pub const sync_marker_str = "SYNC_MARKER_REACHED";
 pub const submit_marker_str = "CH_DATA_SUBMITTED_MARKER";
-const read_timeout_ms = 1_000;
 
 pub const WalStreamError = error{
 FailedWhileShutdown,
@@ -81,17 +80,17 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
             self.clickhouse_client.deinit();
         }
 
-        pub fn startStreaming(self: *@This(), wal: []const u8) !void {
-            self.postgres_client.startFlow(wal, read_timeout_ms) catch {
+        pub fn startStreaming(self: *@This()) !void {
+            self.postgres_client.startFlow() catch {
                 try self.connection_manager.reportDisconnectAndWait();
                 try self.postgres_client.reconnect();
 
-                try self.postgres_client.startFlow(wal, read_timeout_ms);
+                try self.postgres_client.startFlow();
             };
         }
 
-        pub fn endStreaming(self: *@This(), wal: []const u8) !void {
-            return self.postgres_client.endFlow(wal);
+        pub fn endStreaming(self: *@This()) !void {
+            return self.postgres_client.endFlow();
         }
 
         pub fn stream(self: *@This(), shutdown_event: *Io.Event) !void {
@@ -211,8 +210,6 @@ pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, 
 }
 
 var mock_is_shutting_down = std.atomic.Value(bool).init(false);
-
-const t = @import("t.zig");
 
 // test "WalStream: read and parse correctly" {
 //     const allocator = testing.allocator;

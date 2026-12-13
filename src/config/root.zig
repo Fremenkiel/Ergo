@@ -21,7 +21,7 @@ pub const Config = struct {
 
     test_pause_at:  ?TestPauseOptions = null,
     
-    const PostgresConfig = struct {
+    pub const PostgresConfig = struct {
         host:           []const u8 = "",
         port:           ?u16 = null,
         database:       []const u8 = "",
@@ -32,13 +32,13 @@ pub const Config = struct {
         publication:    []const u8 = "",
     };
 
-    const ClickhouseConfig = struct {
+    pub const ClickhouseConfig = struct {
         host:       []const u8 = "",
         port:       ?u16 = null,
         database:   []const u8 = "",
         user:       []const u8 = "",
         password:   []const u8 = "",
-        secure:     bool = false,
+        sslmode:    ssl.TLS = .off,
     };
 
     const ReplicationConfig = struct {
@@ -128,7 +128,8 @@ test "load: ensure toml read" {
     try testing.expectEqualSlices(u8, "db", conf.clickhouse.database);
     try testing.expectEqualSlices(u8, "default", conf.clickhouse.user);
     try testing.expectEqualSlices(u8, "clickhouse", conf.clickhouse.password);
-    try testing.expectEqual(true, conf.clickhouse.secure);
+    try testing.expect(conf.clickhouse.sslmode == .verify_full);
+    try testing.expectEqualSlices(u8, "./ca.crt", conf.clickhouse.sslmode.verify_full.?);
 
     try testing.expectEqual(500, conf.replication.batch_size);
     try testing.expectEqual(360, conf.replication.flush_interval_ms);
@@ -161,7 +162,8 @@ test "load: ensure env override" {
     try env_map.put("ERGO_CLICKHOUSE_DATABASE", "db");
     try env_map.put("ERGO_CLICKHOUSE_USER", "default");
     try env_map.put("ERGO_CLICKHOUSE_PASSWORD", "clickhouse");
-    try env_map.put("ERGO_CLICKHOUSE_SECURE", "true");
+    try env_map.put("ERGO_CLICKHOUSE_SSLMODE_TYPE", "verify_full");
+    try env_map.put("ERGO_CLICKHOUSE_SSLMODE_PATH", "./ca.crt");
 
     try env_map.put("ERGO_REPLICATION_BATCH_SIZE", "500");
     try env_map.put("ERGO_REPLICATION_FLUSH_INTERVAL_MS", "360");
@@ -188,7 +190,8 @@ test "load: ensure env override" {
     try testing.expectEqualSlices(u8, "db", conf.clickhouse.database);
     try testing.expectEqualSlices(u8, "default", conf.clickhouse.user);
     try testing.expectEqualSlices(u8, "clickhouse", conf.clickhouse.password);
-    try testing.expectEqual(true, conf.clickhouse.secure);
+    try testing.expect(conf.clickhouse.sslmode == .verify_full);
+    try testing.expectEqualSlices(u8, "./ca.crt", conf.clickhouse.sslmode.verify_full.?);
 
     try testing.expectEqual(500, conf.replication.batch_size);
     try testing.expectEqual(360, conf.replication.flush_interval_ms);
@@ -224,7 +227,7 @@ test "load: ensure argv override" {
             "--clickhouse-port", "8443",
             "--clickhouse-database", "db",
             "--clickhouse-user", "default",
-            "--clickhouse-secure",
+            "--clickhouse-sslmode", "require",
 
             "--replication-batch-size", "500",
             "--replication-flush-interval-ms", "360",
@@ -252,7 +255,7 @@ test "load: ensure argv override" {
     try testing.expectEqual(8443, conf.clickhouse.port);
     try testing.expectEqualSlices(u8, "db", conf.clickhouse.database);
     try testing.expectEqualSlices(u8, "default", conf.clickhouse.user);
-    try testing.expectEqual(true, conf.clickhouse.secure);
+    try testing.expect(conf.clickhouse.sslmode == .require);
 
     try testing.expectEqual(500, conf.replication.batch_size);
     try testing.expectEqual(360, conf.replication.flush_interval_ms);
@@ -284,7 +287,7 @@ test "load: ensure correct override order" {
             "--clickhouse-port", "6666",
             "--clickhouse-database", "arg",
             "--clickhouse-user", "arg",
-            "--clickhouse-secure",
+            "--clickhouse-sslmode", "require",
 
             "--replication-batch-size", "7777",
             "--replication-flush-interval-ms", "8888",
@@ -306,8 +309,7 @@ test "load: ensure correct override order" {
     try env_map.put("ERGO_CLICKHOUSE_PORT", "2222");
     try env_map.put("ERGO_CLICKHOUSE_DATABASE", "env");
     try env_map.put("ERGO_CLICKHOUSE_USER", "env");
-    try env_map.put("ERGO_CLICKHOUSE_PASSWORD", "env");
-    try env_map.put("ERGO_CLICKHOUSE_SECURE", "false");
+    try env_map.put("ERGO_CLICKHOUSE_SSLMODE_TYPE", "off");
 
     try env_map.put("ERGO_REPLICATION_BATCH_SIZE", "3333");
     try env_map.put("ERGO_REPLICATION_FLUSH_INTERVAL_MS", "4444");
@@ -331,7 +333,7 @@ test "load: ensure correct override order" {
     try testing.expectEqual(6666, conf.clickhouse.port);
     try testing.expectEqualSlices(u8, "arg", conf.clickhouse.database);
     try testing.expectEqualSlices(u8, "arg", conf.clickhouse.user);
-    try testing.expectEqual(true, conf.clickhouse.secure);
+    try testing.expect(conf.clickhouse.sslmode == .require);
 
     try testing.expectEqual(7777, conf.replication.batch_size);
     try testing.expectEqual(8888, conf.replication.flush_interval_ms);

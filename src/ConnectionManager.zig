@@ -3,6 +3,8 @@ const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
 
+const config = @import("config/root.zig");
+const ergo = @import("ergo.zig");
 const postgres = @import("postgres/root.zig");
 const ssl = @import("ssl");
 
@@ -16,18 +18,18 @@ pub const ConnectionManager = @This();
 allocator: mem.Allocator,
 io: Io,
 
-postgres_config: postgres.Client.Config,
+postgres_config: config.Config.PostgresConfig,
 
 mutex: Io.Mutex,
 cond_streaming: Io.Condition,
 cond_probing: Io.Condition,
 state: ConnectionStates,
 
-pub fn init(allocator: mem.Allocator, io: Io, conf: postgres.Client.Config) @This() {
+pub fn init(allocator: mem.Allocator, io: Io, postgres_config: postgres.Client.Config) @This() {
     return .{
         .allocator = allocator,
         .io = io,
-        .pg_config = conf,
+        .postgres_config = postgres_config,
         .mutex = .init,
         .cond_streaming = .init,
         .cond_probing = .init,
@@ -35,54 +37,67 @@ pub fn init(allocator: mem.Allocator, io: Io, conf: postgres.Client.Config) @Thi
     };
 }
 
-fn sleep(self: *@This(), backoff_ms: u64, max_backoff_ms: u64) !u64 {
-    try Io.sleep(self.io, Io.Duration{ .nanoseconds = backoff_ms * std.time.ns_per_ms }, .real);
+fn sleep(c: *ConnectionManager, backoff_ms: u64, max_backoff_ms: u64) !u64 {
+    try Io.sleep(c.io, Io.Duration{ .nanoseconds = backoff_ms * std.time.ns_per_ms }, .real);
     if (backoff_ms < max_backoff_ms) {
         return backoff_ms * 2;
     }
     return backoff_ms;
 }
 
-pub fn runProber(self: *@This()) anyerror!void {
+pub fn runProber(c: *ConnectionManager) anyerror!void {
     var backoff_ms: u64 = 100;
     const max_backoff_ms: u64 = 10_000;
 
     while (true) {
         {
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
+            try c.mutex.lock(c.io);
+            defer c.mutex.unlock(c.io);
 
-            while (self.state == .streaming) {
-                try self.cond_probing.wait(self.io, &self.mutex);
+            while (c.state == .streaming) {
+                try c.cond_probing.wait(c.io, &c.mutex);
             }
         }
 
         {
-            var client = postgres.Client.init(self.io, self.allocator, self.postgres_config) catch {
-                backoff_ms = try self.sleep(backoff_ms, max_backoff_ms);
+            var postgres_client = postgres.Client.init(
+            c.allocator,
+            c.io,
+            c.postgres_config.host,
+            c.postgres_config.port,
+            c.postgres_config.sslmode,
+            c.postgres_config.user,
+            c.postgres_config.password,
+            c.postgres_config.database,
+            ergo.application_name,
+            c.postgres_config.slot,
+            c.postgres_config.publication,
+            .{})  catch {
+                backoff_ms = try c.sleep(backoff_ms, max_backoff_ms);
                 continue;
             };
-            defer client.deinit();
+
+            defer postgres_client.deinit();
         }
 
-        try self.mutex.lock(self.io);
-        self.state = .streaming;
+        try c.mutex.lock(c.io);
+        c.state = .streaming;
 
-        self.cond_streaming.signal(self.io);
-        self.mutex.unlock(self.io);
+        c.cond_streaming.signal(c.io);
+        c.mutex.unlock(c.io);
 
         backoff_ms = 100;
     }
 }
 
-pub fn reportDisconnectAndWait(self: *@This()) !void {
-    try self.mutex.lock(self.io);
-    defer self.mutex.unlock(self.io);
+pub fn reportDisconnectAndWait(c: *ConnectionManager) !void {
+    try c.mutex.lock(c.io);
+    defer c.mutex.unlock(c.io);
 
-    self.state = .probing;
-    self.cond_probing.signal(self.io);
+    c.state = .probing;
+    c.cond_probing.signal(c.io);
 
-    while (self.state != .streaming) {
-        try self.cond_streaming.wait(self.io, &self.mutex);
+    while (c.state != .streaming) {
+        try c.cond_streaming.wait(c.io, &c.mutex);
     }
 }

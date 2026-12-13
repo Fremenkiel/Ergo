@@ -20,8 +20,6 @@ pub const Ergo = struct {
     allocator: Allocator,
     io: Io,
 
-    slot: []const u8,
-
     streamer: WalStream,
 
     connection_manager: ConnectionManager,
@@ -41,46 +39,43 @@ pub const Ergo = struct {
         ergo.* = .{
             .allocator = allocator,
             .io = io,
-            .slot = config.postgres.slot,
             .connection_manager = undefined,
             .streamer = undefined,
         };
 
-        var clickhouse_client = try clickhouse.Client.init(allocator, io, .{
-            .host = config.clickhouse.host,
-            .port = config.clickhouse.port.?,
-            .database = config.clickhouse.database,
-            .username = config.clickhouse.user,
-            .password = config.clickhouse.password,
-            .application_name = application_name,
-        }, os_user);
+        var clickhouse_client = try clickhouse.Client.init(
+        allocator,
+        io,
+        config.clickhouse.host,
+        config.clickhouse.port.?,
+        config.clickhouse.sslmode,
+        config.clickhouse.user,
+        config.clickhouse.password,
+        config.clickhouse.database,
+        application_name,
+        os_user,
+        .{});
         errdefer clickhouse_client.deinit();
 
-        // implement these
+        // todo: implement these (KSWA)
         _ = config.replication.batch_size;
 
-        var postgres_client = try postgres.Client.init(allocator, io, .{
-            .host = config.postgres.host,
-            .port = config.postgres.port,
-            .database = config.postgres.database,
-            .username = config.postgres.user,
-            .password = config.postgres.password,
-            .application_name = application_name,
-            .timeout_ms = 10_000,
-            .sslmode = config.postgres.sslmode
-        });
+        var postgres_client = try postgres.Client.init(
+        allocator,
+        io,
+        config.postgres.host,
+        config.postgres.port,
+        config.postgres.sslmode,
+        config.postgres.user,
+        config.postgres.password,
+        config.postgres.database,
+        application_name,
+        config.postgres.slot,
+        config.postgres.publication,
+        .{});
         errdefer postgres_client.deinit();
 
-        ergo.connection_manager = ConnectionManager.init(allocator, io, .{
-            .host = config.postgres.host,
-            .port = config.postgres.port,
-            .database = config.postgres.database,
-            .username = config.postgres.user,
-            .password = config.postgres.password,
-            .application_name = application_name,
-            .timeout_ms = 10_000,
-            .sslmode = config.postgres.sslmode
-        });
+        ergo.connection_manager = ConnectionManager.init(allocator, io, config.postgres);
 
         const barrier_ptr = if (config.test_pause_at) |test_pause_at| switch (test_pause_at) {
             .transaction_received_before_enqueue => &ergo.transaction_received_barrier,
@@ -111,13 +106,13 @@ pub const Ergo = struct {
         ergo.sigcall_future = try io.concurrent(waitForSignal, .{ ergo, mask });
         errdefer if (ergo.sigcall_future) |*future| future.cancel(io);
 
-        try ergo.streamer.startStreaming(ergo.slot);
+        try ergo.streamer.startStreaming();
 
         return ergo;
     }
     
     pub fn deinit(self: *@This()) void {
-        self.streamer.endStreaming(self.slot) catch |err| std.log.err("Error: An error occurred while ending stream: {s}\n", .{ @errorName(err) });
+        self.streamer.endStreaming() catch |err| std.log.err("Error: An error occurred while ending stream: {s}\n", .{ @errorName(err) });
 
         if (self.prober_future) |*future| {
             future.cancel(self.io) catch {};

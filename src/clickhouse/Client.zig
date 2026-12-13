@@ -17,6 +17,7 @@ const packet = @import("packet.zig");
 const protocol = @import("protocol.zig");
 
 const Column = @import("Column.zig");
+const CompressedData = @import("CompressedData.zig");
 const BulkInsert = @import("BulkInsert.zig");
 const Error = @import("Error.zig");
 const Transaction = @import("../Transaction.zig");
@@ -32,13 +33,13 @@ io: Io,
 
 host: []const u8,
 port: u16,
+tls: TLS,
 username: []const u8,
 password: []const u8,
 database: []const u8,
 application_name: []const u8,
-tls: TLS,
 os_user: []const u8,
-config: Config,
+opts: Opts,
 
 stream: ?Stream,
 
@@ -52,7 +53,7 @@ bulk_insert: BulkInsert,
 server_info: ?protocol.ServerInfo,
 last_error: ?*Error,
 
-pub const Config = struct {
+pub const Opts = struct {
     keepalive: bool = true,
     keepalive_idle: ?u32 = 30,
     keepalive_interval: ?u32 = 10,
@@ -66,15 +67,16 @@ pub fn init(
     io: Io,
     host: []const u8,
     port: u16,
+    tls: TLS,
     username: []const u8,
     password: []const u8,
     database: []const u8,
     application_name: []const u8,
-    tls: TLS,
     os_user: []const u8,
-    config: Config
+    opts: Opts
     ) InitError!*Client {
     var client = try allocator.create(Client);
+
     client.* = .{
         .allocator = allocator,
         .io = io,
@@ -86,7 +88,7 @@ pub fn init(
         .application_name = application_name,
         .tls = tls,
         .os_user = os_user,
-        .config = config,
+        .opts = opts,
         .stream = null,
         .bulk_insert = .init(allocator),
         .server_info = null,
@@ -99,6 +101,32 @@ pub fn init(
     return client;
 }
 
+// for testing
+pub fn fixed(buf: []u8) Client {
+    var fixed_reader = Io.Reader.fixed(&buf);
+    var fixed_writer = Io.Writer.fixed(&buf);
+
+    return .{
+        .allocator = undefined,
+        .io = undefined,
+        .host = undefined,
+        .port = undefined,
+        .username = undefined,
+        .password = undefined,
+        .database = undefined,
+        .application_name = undefined,
+        .tls = undefined,
+        .os_user = undefined,
+        .opts = undefined,
+        .stream = undefined,
+        .reader = .init(&fixed_reader),
+        .writer = .init(&fixed_writer),
+        .bulk_insert = undefined,
+        .server_info = undefined,
+        .last_error = undefined,
+    };
+}
+
 pub fn deinit(c: *Client) void {
     if (c.server_info) |*info| {
         info.deinit(c.allocator);
@@ -109,7 +137,7 @@ pub fn deinit(c: *Client) void {
     }
 
     if (c.stream) |stream| {
-        stream.deinit(c.io);
+        stream.deinit();
     }
 
     c.bulk_insert.deinit();
@@ -121,20 +149,21 @@ pub const ConnectError = Stream.InitError || protocol.ClientHello.Error || proto
 
 pub fn connect(c: *Client) ConnectError!void {
     c.stream = try .init(c.allocator, c.io, c.host, c.port, c.tls, .{
-        .keepalive = c.config.keepalive,
-        .keepalive_idle = c.config.keepalive_idle,
-        .keepalive_interval = c.config.keepalive_interval,
-        .keepalive_count = c.config.keepalive_count,
+        .keepalive = c.opts.keepalive,
+        .keepalive_idle = c.opts.keepalive_idle,
+        .keepalive_interval = c.opts.keepalive_interval,
+        .keepalive_count = c.opts.keepalive_count,
     });
+    errdefer c.stream.?.deinit();
 
-    var stream_reader = c.stream.reader(&c.read_buffer);
-    var stream_writer = c.stream.writer(&c.write_buffer);
+    var stream_reader = c.stream.?.reader(&c.read_buffer);
+    var stream_writer = c.stream.?.writer(&c.write_buffer);
 
     c.reader = .init(&stream_reader.interface);
     c.writer = .init(&stream_writer.interface);
 
-    try protocol.ClientHello.write(c.writer.?, c.config);
-    c.server_info = try protocol.ServerInfo.read(c.allocator, c.reader.?);
+    try protocol.ClientHello.write(&c.writer, c.username, c.password, c.database, c.application_name);
+    c.server_info = try protocol.ServerInfo.read(c.allocator, &c.reader);
 }
 
 pub fn disconnect(c: *Client) void {
@@ -193,7 +222,7 @@ pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!void {
     try c.ensureStream();
 
     // todo: this seems wrong (KSWA)
-    const address = try c.allocator.print("[::ffff:127.0.0.1]:{d}", .{ c.config.port });
+    const address = try c.allocator.print("[::ffff:127.0.0.1]:{d}", .{ c.port });
     defer c.allocator.free(address);
 
     const timestamp = Io.Clock.real.now(c.io).toMicroseconds();
@@ -204,20 +233,20 @@ pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!void {
     try c.writer.writeString(query_id);
 
     try protocol.ClientInfo.write(
-    c.writer,
+    &c.writer,
     query_id,
-    c.config.username,
+    c.username,
     address,
     timestamp,
     c.os_user,
-    c.config.application_name
+    c.application_name
     );
 
     try c.writer.writeString(""); // Empty settings
     try c.writer.writeString(""); // auth_hash
 
     try c.writer.writeVarInt(2); // stage: Complete
-    try c.writer.writeVarInt(c.config.settings.compression_method); // compression enabled
+    try c.writer.writeVarInt(CompressedData.CompressionMethod.LZ4); // compression enabled
 
     try c.writer.writeString(query_str);
 
@@ -465,54 +494,6 @@ pub fn endOfStream(c: *Client) !void {
     try c.processQueryResponse();
 }
 
-// Tests
-fn setupMockClient(allocator: std.mem.Allocator, io: std.Io) !Client {
-    return .{
-        .allocator = allocator,
-        .io = io,
-        .config = .{
-            .host = "localhost",
-            .port = 9000,
-            .username = "default",
-            .password = "clickhouse",
-            .database = "audit_log",
-        },
-        .stream = null,
-        .stream_reader = null,
-        .stream_writer = null,
-        .reader = null,
-        .writer = null,
-        .server_info = null,
-        .last_error = null,
-        .os_user = "kswa",
-    };
-}
-
-fn setupFixedReaderWriterMockClient(allocator: std.mem.Allocator, io: std.Io) !Client {
-    var client = try setupMockClient(allocator, io);
-
-    const buffer = try allocator.alloc(u8, 4096);
-
-    client.reader = try allocator.create(std.Io.Reader);
-    client.reader.?.* = std.Io.Reader.fixed(buffer);
-
-    client.writer = try allocator.create(std.Io.Writer);
-    client.writer.?.* = std.Io.Writer.fixed(buffer);
-
-    return client;
-}
-
-fn teardownFixedReaderWriterMockClient(allocator: std.mem.Allocator, client: *Client) void {
-    if (client.writer) |w| {
-        allocator.free(w.buffer);
-        allocator.destroy(w);
-    }
-    if (client.reader) |r| {
-        allocator.destroy(r);
-    }
-    client.deinit();
-}
-
 fn writeMockDataBlock(c: *Client) !void {
     try c.writer.writeVarInt(1);
     try c.writer.writeByte(0); // is_overflows
@@ -551,7 +532,18 @@ test "ensureStream recover lost connect" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    var client = try setupMockClient(allocator, io);
+    var client = try Client.init(
+    allocator, 
+    io, 
+    "localhost", 
+    9000, 
+    .off, 
+    "default", 
+    "clickhouse", 
+    "audit_log", 
+    "ergo", 
+    "kswa", 
+    .{});
     defer client.deinit();
 
     try std.testing.expect(client.stream == null);
@@ -577,14 +569,18 @@ test "startInsert ensure correct query info" {
     const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
     defer allocator.free(os_user);
 
-    var client = Client.init(allocator, io, .{
-        .host = "localhost",
-        .port = 9000,
-        .username = "default",
-        .password = "clickhouse",
-        .database = "audit_log",
-        .application_name = "Ergo test",
-    }, os_user);
+    var client = try Client.init(
+    allocator, 
+    io, 
+    "localhost", 
+    9000, 
+    .off, 
+    "default", 
+    "clickhouse", 
+    "audit_log", 
+    "ergo", 
+    "kswa", 
+    .{});
     defer client.deinit();
 
     try client.connect();
@@ -597,10 +593,11 @@ test "startInsert ensure correct query info" {
 
 test "readBlock ensure correct read | non-null current_block" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
 
-    var client = try setupFixedReaderWriterMockClient(allocator, io);
-    defer teardownFixedReaderWriterMockClient(allocator, &client);
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+
+    var client: Client = .fixed(buffer);
 
     try writeMockDataBlock(&client);
 
@@ -631,10 +628,11 @@ fn expectEqualColumnDefinition(name: []const u8, type_str: []const u8, column: C
 
 test "processQueryResponse ensure correct read | Data" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
 
-    var client = try setupFixedReaderWriterMockClient(allocator, io);
-    defer teardownFixedReaderWriterMockClient(allocator, &client);
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+
+    var client: Client = .fixed(buffer);
 
     try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.Data));
 
@@ -651,10 +649,11 @@ test "processQueryResponse ensure correct read | Data" {
 
 test "processQueryResponse ensure correct read | Progress" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
 
-    var client = try setupFixedReaderWriterMockClient(allocator, io);
-    defer teardownFixedReaderWriterMockClient(allocator, &client);
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+
+    var client: Client = .fixed(buffer);
 
     try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.Progress));
     try client.writer.writeInt(u64, 32, .little);
@@ -674,10 +673,11 @@ test "processQueryResponse ensure correct read | Progress" {
 
 test "processQueryResponse ensure correct read | TableColumns" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
 
-    var client = try setupFixedReaderWriterMockClient(allocator, io);
-    defer teardownFixedReaderWriterMockClient(allocator, &client);
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+
+    var client: Client = .fixed(buffer);
 
     try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.TableColumns));
     try client.writer.writeString("Table name");
@@ -693,10 +693,11 @@ test "processQueryResponse ensure correct read | TableColumns" {
 
 test "processQueryResponse ensure correct read | EndOfStream" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
 
-    var client = try setupFixedReaderWriterMockClient(allocator, io);
-    defer teardownFixedReaderWriterMockClient(allocator, &client);
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+
+    var client: Client = .fixed(buffer);
 
     try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.EndOfStream));
 
@@ -708,10 +709,11 @@ test "processQueryResponse ensure correct read | EndOfStream" {
 
 test "processQueryResponse ensure correct read | Exception" {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
 
-    var client = try setupFixedReaderWriterMockClient(allocator, io);
-    defer teardownFixedReaderWriterMockClient(allocator, &client);
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+
+    var client: Client = .fixed(buffer);
 
     try client.writer.writeVarInt(@intFromEnum(packet.ServerPacket.Exception));
 
@@ -750,14 +752,18 @@ test "writeLog" {
     const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
     defer allocator.free(os_user);
 
-    var client = Client.init(allocator, io, .{
-        .host = "localhost",
-        .port = 9000,
-        .username = "default",
-        .password = "clickhouse",
-        .database = "audit_log",
-        .application_name = "Ergo test",
-    }, os_user);
+    var client = try Client.init(
+    allocator,
+    io,
+    "localhost",
+    9000,
+    .off,
+    "default",
+    "clickhouse",
+    "audit_log",
+    "Ergo test",
+    os_user,
+    .{});
     defer client.deinit();
 
     try client.connect();
@@ -768,6 +774,7 @@ test "writeLog" {
     try audit_log.ensureUnusedCapacity(allocator, 4);
 
     var rows: std.ArrayList(Transaction.Row) = .empty;
+    // todo: redo this, owner deinit (KSWA)
     // deinit through types.Transaction
 
     try rows.ensureUnusedCapacity(allocator, 4);
@@ -804,14 +811,18 @@ test "insertRow ensure correct insertion" {
     const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
     defer allocator.free(os_user);
 
-    var client = Client.init(allocator, io, .{
-        .host = "localhost",
-        .port = 9000,
-        .username = "default",
-        .password = "clickhouse",
-        .database = "audit_log",
-        .application_name = "Ergo test",
-    }, os_user);
+    var client = try Client.init(
+    allocator,
+    io,
+    "localhost",
+    9000,
+    .off,
+    "default",
+    "clickhouse",
+    "audit_log",
+    "Ergo test",
+    os_user,
+    .{});
     defer client.deinit();
 
     try client.connect();

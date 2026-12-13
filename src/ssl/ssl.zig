@@ -168,6 +168,7 @@ pub const SSL = struct {
     WouldBlock,
     ConnectionClosed,
     ReadFailed,
+    TlsReadFailed,
     };
 
     pub fn read(self: *@This(), buffer: []u8) !usize {

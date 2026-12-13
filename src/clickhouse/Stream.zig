@@ -28,7 +28,7 @@ ssl_ctx: ?SSL,
 
 pub const InitError = error{
 SSLNotSupportedByServer,
-};
+} || AttemptConnectionError || SetKeepaliveError || WriteAllError || ReadError || SSL.InitError;
 
 pub fn init(allocator: Allocator, io: Io, host: []const u8, port: u16, tls: TLS, config: Config) InitError!Stream {
     const io_stream = try attemptConnection(io, host, port);
@@ -44,20 +44,14 @@ pub fn init(allocator: Allocator, io: Io, host: []const u8, port: u16, tls: TLS,
         });
     }
 
-    const buffer = try allocator.alloc(u8, 1024);
-    errdefer allocator.free(buffer);
-
     var stream: Stream = .{
         .ssl_ctx = null,
         .stream = io_stream,
-        .buffer = buffer,
-        .writer = io_stream.writer(io, buffer),
         .io = io,
     };
 
     if (is_unix == false and tls != .off)  {
         try stream.writeAll(&.{ 0, 0, 0, 8, 4, 210, 22, 47 });
-        try stream.flush();
 
         var buf = [1]u8{0};
         _ = try stream.read(&buf);
@@ -77,12 +71,11 @@ pub fn init(allocator: Allocator, io: Io, host: []const u8, port: u16, tls: TLS,
     return stream;
 }
 
-pub fn deinit(self: *Stream, allocator: Allocator) void {
+pub fn deinit(self: *Stream) void {
     if (self.ssl_ctx) |*s| {
         s.deinit();
     }
     self.stream.close(self.io);
-    allocator.free(self.buffer);
 }
 
 pub const WriteAllError = SSL.WriteError || Io.Writer.Error;
@@ -91,7 +84,8 @@ pub fn writeAll(s: *Stream, data: []const u8) WriteAllError!void {
     if (data.len == 0) return;
 
     if (s.ssl_ctx) |*ssl_ctx| {
-        return ssl_ctx.write(data);
+        _ = try ssl_ctx.write(data);
+        return;
     }
 
     var w = s.stream.writer(s.io, &.{});
@@ -99,15 +93,7 @@ pub fn writeAll(s: *Stream, data: []const u8) WriteAllError!void {
     try w.interface.writeAll(data);
 }
 
-pub const FlushError = Io.Writer.Error;
-
-pub fn flush(self: *@This()) FlushError!void {
-    if (!self.ssl_ctx) return;
-
-    try self.writer.interface.flush();
-}
-
-pub const ReadError = SSL.ReadError || net.Stream.Reader.Error;
+pub const ReadError = SSL.ReadError || net.Stream.Reader.Error || Io.Reader.StreamError;
 
 pub fn read(self: *Stream, buf: []u8) ReadError!usize {
     if (buf.len == 0) return 0;

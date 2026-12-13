@@ -24,6 +24,7 @@ const protocol = @import("protocol.zig");
 pub const Stream = @This();
 
 pub const Config = struct {
+    timeout_ms: i32 = 1_000,
     keepalive: bool = true,
     keepalive_idle: ?u32 = 30,
     keepalive_interval: ?u32 = 10,
@@ -32,15 +33,15 @@ pub const Config = struct {
 
 io: Io,
 
+timeout_ms: i32,
+
 stream: Io.net.Stream,
-buffer: []u8,
-writer: net.Stream.Writer,
 
 ssl_ctx: ?SSL,
 
 pub const InitError = error{
 SSLNotSupportedByServer
-} || AttemptConnectionError || KeepaliveError || Allocator.Error || WriteAllError || ReadError || SSL.InitError;
+} || AttemptConnectionError || KeepaliveError || WriteAllError || ReadError || SSL.InitError;
 
 pub fn init(allocator: Allocator, io: Io, host: []const u8, port: ?u16, tls: TLS, config: Config) InitError!Stream {
     const io_stream = try attemptConnection(io, host, port);
@@ -56,14 +57,9 @@ pub fn init(allocator: Allocator, io: Io, host: []const u8, port: ?u16, tls: TLS
         });
     }
 
-    const buffer = try allocator.alloc(u8, 1028);
-    errdefer allocator.free(buffer);
-
     var stream: Stream = .{
         .ssl_ctx = null,
         .stream = io_stream,
-        .buffer = buffer,
-        .writer = io_stream.writer(io, buffer),
         .io = io,
     };
 
@@ -89,12 +85,11 @@ pub fn init(allocator: Allocator, io: Io, host: []const u8, port: ?u16, tls: TLS
     return stream;
 }
 
-pub fn deinit(s: *Stream, allocator: Allocator) void {
+pub fn deinit(s: *Stream) void {
     if (s.ssl_ctx) |*ssl_ctx| {
         ssl_ctx.deinit();
     }
     s.stream.close(s.io);
-    allocator.free(s.buffer);
 }
 
 const ShutdownHow = enum { recv, send, both };
@@ -125,53 +120,54 @@ pub fn shutdown(s: *const Stream, how: ShutdownHow) ShutdownError!void {
 pub const WriteAllError = SSL.WriteError || Io.Writer.Error;
 
 pub fn writeAll(s: *Stream, data: []const u8) WriteAllError!void {
+    if (data.len == 0) return;
+
     if (s.ssl_ctx) |*ssl_ctx| {
-        return ssl_ctx.write(data);
+        _ = try ssl_ctx.write(data);
+        return;
     }
 
-    try s.writer.interface.writeAll(data);
-    // todo: seperate flush (KSWA)
-    try s.writer.interface.flush();
+    var w = s.stream.writer(s.io, &.{});
+
+    try w.interface.writeAll(data);
 }
 
-pub const ReadError = SSL.ReadError || net.Stream.Reader.Error;
-
-pub fn read(s: *Stream, buf: []u8) ReadError!usize {
-    if (s.ssl_ctx) |*ssl_ctx| {
-        return ssl_ctx.read(buf);
-    }
-
-    var vecs: [1][]u8 = .{buf};
-    const n = try s.stream.read(s.io, &vecs);
-
-    if (n == 0 and buf.len != 0)
-    return ReadError.EndOfStream;
-
-    return n;
-}
-
-pub const ReadWithTimeoutError = error{
-Timeout,
-UnexpectedPollEvent,
-} || ReadError;
+pub const ReadWithTimeoutError = ReadError;
 
 // todo: redo with async select (kevin)
-pub fn readWithTimeout(s: *Stream, buffer: []u8, timeout_ms: i32) ReadWithTimeoutError!usize {
+pub fn readWithTimeout(s: *Stream, buffer: []u8) ReadWithTimeoutError!usize {
     var fds = [_]std.posix.pollfd{
         .{ .fd = s.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
     };
 
-    const ready_count = try posix.poll(&fds, timeout_ms);
+    const ready_count = try posix.poll(&fds, s.timeout_ms);
 
     if (ready_count == 0) {
-        return ReadWithTimeoutError.Timeout;
+        return ReadWithTimeoutError.ConnectionTimedOut;
     }
 
     if ((fds[0].revents & posix.POLL.IN) != 0) {
         return s.read(buffer);
     }
 
-    return ReadWithTimeoutError.UnexpectedPollEvent;
+    return ReadWithTimeoutError.Unexpected;
+}
+
+pub const ReadError = SSL.ReadError || net.Stream.Reader.Error;
+
+pub fn read(self: *Stream, buf: []u8) ReadError!usize {
+    if (buf.len == 0) return 0;
+
+    const n = if (self.ssl_ctx) |*s|
+        try s.read(buf)
+    else blk: {
+        var vecs: [1][]u8 = .{buf};
+        break :blk try self.stream.read(self.io, &vecs);
+    };
+
+    if (n == 0) return error.EndOfStream;
+
+    return n;
 }
 
 pub const KeepaliveError = posix.SetSockOptError;
@@ -244,6 +240,119 @@ fn isUnix(host: []const u8) bool {
 
     return false;
 }
+
+pub fn reader(s: *Stream, buf: []u8) Reader {
+    return .{
+        .stream = s,
+        .interface = .{
+            .vtable = &Reader.vtable,
+            .buffer = buf,
+            .seek = 0,
+            .end = 0,
+        },
+    };
+}
+pub const Reader = struct {
+    stream: *Stream,
+    interface: Io.Reader,
+    err: ?ReadError = null,
+
+    const vtable: Io.Reader.VTable = .{
+        .stream = streamFn,
+    };
+
+    fn streamFn(
+        r: *Io.Reader,
+        w: *Io.Writer,
+        limit: Io.Limit,
+    ) Io.Reader.StreamError!usize {
+        if (limit == .nothing) return 0;
+
+        const self: *Reader = @alignCast(
+            @fieldParentPtr("interface", r),
+        );
+
+        const dest = limit.slice(
+            try w.writableSliceGreedy(1),
+        );
+
+        const n = self.stream.readWithTimeout(dest) catch |err| switch (err) {
+            ReadWithTimeoutError.EndOfStream => return error.EndOfStream,
+            else => {
+                self.err = err;
+                return error.ReadFailed;
+            },
+        };
+
+        if (n == 0) return error.EndOfStream;
+
+        w.advance(n);
+
+        return n;
+    }
+};
+
+pub fn writer(s: *Stream, buf: []u8) Writer {
+    return .{
+        .stream = s,
+        .interface = .{
+            .vtable = &Writer.vtable,
+            .buffer = buf,
+            .end = 0,
+        },
+    };
+}
+
+pub const Writer = struct {
+    stream: *Stream,
+    interface: Io.Writer,
+    err: ?WriteAllError = null,
+
+    const vtable: Io.Writer.VTable = .{
+        .drain = drain,
+    };
+
+    fn drain(
+        w: *Io.Writer,
+        data: []const []const u8,
+        splat: usize,
+    ) Io.Writer.Error!usize {
+        const self: *Writer = @alignCast(
+            @fieldParentPtr("interface", w),
+        );
+
+        try self.writeAll(w.buffered());
+        w.end = 0;
+
+        var written: usize = 0;
+
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.writeAll(bytes);
+            written += bytes.len;
+        }
+
+        const last = data[data.len - 1];
+
+        for (0..splat) |_| {
+            try self.writeAll(last);
+            written += last.len;
+        }
+
+        return written;
+    }
+
+    fn writeAll(
+        self: *Writer,
+        bytes: []const u8,
+    ) Io.Writer.Error!void {
+        if (bytes.len == 0) return;
+
+        self.stream.writeAll(bytes) catch |err| {
+            self.err = err;
+            return error.WriteFailed;
+        };
+    }
+};
 
 const testing = std.testing;
 

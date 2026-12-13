@@ -28,10 +28,10 @@ pub const ClientHello = struct {
     ) Error!void {
         try writer.writeVarInt(@intFromEnum(packet.ClientPacket.Hello));
 
-        try writer.writeString(writer, application_name);
-        try writer.writeVarInt(writer, CLIENT_VERSION_MAJOR);
-        try writer.writeVarInt(writer, CLIENT_VERSION_MINOR);
-        try writer.writeVarInt(writer, PROTOCOL_VERSION);
+        try writer.writeString(application_name);
+        try writer.writeVarInt(CLIENT_VERSION_MAJOR);
+        try writer.writeVarInt(CLIENT_VERSION_MINOR);
+        try writer.writeVarInt(PROTOCOL_VERSION);
 
         try writer.writeInt(u8, @as(u8, @truncate(database.len)), .little);
         try writer.writeAll(database);
@@ -54,22 +54,22 @@ pub const ClientInfo = struct {
         const hostname = try std.posix.gethostname(&hostname_buf);
 
         try writer.writeInt(u8, 1, .little); // query_kind marker = 1 (init)
-        try writer.writeString(writer, initial_user);
-        try writer.writeString(writer, query_id);
-        try writer.writeString(writer, initial_address);
+        try writer.writeString(initial_user);
+        try writer.writeString(query_id);
+        try writer.writeString(initial_address);
         try writer.writeInt(i64, initial_timestamp, .little);
 
         try writer.writeInt(u8, 1, .little); // query_interface = 1 (TCP)
 
-        try writer.writeString(writer, os_user);
-        try writer.writeString(writer, hostname);
-        try writer.writeString(writer, application_name);
-        try writer.writeVarInt(writer, CLIENT_VERSION_MAJOR);
-        try writer.writeVarInt(writer, CLIENT_VERSION_MINOR);
-        try writer.writeVarInt(writer, PROTOCOL_VERSION);
-        try writer.writeString(writer, ""); // quota_key
-        try writer.writeVarInt(writer, 0); // distributed_depth
-        try writer.writeVarInt(writer, CLIENT_VERSION_PATCH);
+        try writer.writeString(os_user);
+        try writer.writeString(hostname);
+        try writer.writeString(application_name);
+        try writer.writeVarInt(CLIENT_VERSION_MAJOR);
+        try writer.writeVarInt(CLIENT_VERSION_MINOR);
+        try writer.writeVarInt(PROTOCOL_VERSION);
+        try writer.writeString(""); // quota_key
+        try writer.writeVarInt(0); // distributed_depth
+        try writer.writeVarInt(CLIENT_VERSION_PATCH);
         try writer.writeInt(u8, 0, .little); // open_telemetry = off
         // todo: flush? (KSWA)
     }
@@ -86,10 +86,10 @@ pub const ServerInfo = struct {
 
     pub const Error = error{
     InvalidServerPacket,
-    } || Reader.Error;
+    } || Reader.Error || Allocator.Error;
 
     pub fn read(allocator: Allocator, reader: *Reader) Error!@This() {
-        const server_packet = try reader.readVarInt(reader);
+        const server_packet = try reader.readVarInt();
 
         if (server_packet != @intFromEnum(packet.ServerPacket.Hello)) {
             return Error.InvalidServerPacket;
@@ -97,15 +97,15 @@ pub const ServerInfo = struct {
 
         const name = try allocator.dupe(u8, try reader.readString());
 
-        const major_version = try reader.readVarInt(reader);
-        const minor_version = try reader.readVarInt(reader);
-        const revision = try reader.readVarInt(reader);
+        const major_version = try reader.readVarInt();
+        const minor_version = try reader.readVarInt();
+        const revision = try reader.readVarInt();
 
-        const tz = try allocator.dupe(u8, try reader.readString(reader));
+        const tz = try allocator.dupe(u8, try reader.readString());
 
-        const display = try allocator.dupe(u8, try reader.readString(reader));
+        const display = try allocator.dupe(u8, try reader.readString());
 
-        const version_patch = try reader.readVarInt(reader);
+        const version_patch = try reader.readVarInt();
 
         return .{
             .name = name,

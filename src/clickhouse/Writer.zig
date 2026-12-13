@@ -14,7 +14,7 @@ pub fn init(inner: *Io.Writer) Writer {
     };
 }
 
-pub const Error = Io.Writer.Error;
+pub const Error = Stream.WriteAllError;
 
 pub fn writeString(w: *Writer, str: []const u8) Error!void {
     try w.writeVarInt(str.len);

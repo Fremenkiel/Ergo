@@ -18,8 +18,9 @@ const Parser = @import("Parser.zig");
 const Stream = @import("Stream.zig");
 const SASL = @import("Sasl.zig");
 const Transaction = @import("../Transaction.zig");
+const Reader = @import("Reader.zig");
+const Writer = @import("Writer.zig");
 
-const Reader = @import("reader.zig").Reader(Stream);
 
 pub const Client = @This();
 
@@ -40,23 +41,24 @@ pub const State = enum {
     transaction,
 };
 
-pub const Config = struct {
-    host: []const u8,
-    port: ?u16,
-    sslmode: TLS = .off,
-    timeout_ms: i32,
-
-    username: []const u8,
-    password: ?[]const u8,
-    database: []const u8,
-    application_name: []const u8,
+pub const Opts = struct {
     startup_parameters: ?std.hash_map.StringHashMap([]const u8),
 };
 
 allocator: mem.Allocator,
 io: Io,
 
-config: Config,
+host: []const u8,
+port: ?u16,
+sslmode: TLS,
+username: []const u8,
+password: ?[]const u8,
+database: []const u8,
+application_name: []const u8,
+slot: []const u8,
+publication: []const u8,
+
+opts: Opts,
 
 last_lsn: u64 = 0,
 last_timestamp: i64 = 0,
@@ -72,26 +74,51 @@ err_data: ?[]const u8,
 
 stream: ?Stream,
 
+read_buffer: [8192]u8 = undefined,
+write_buffer: [8192]u8 = undefined,
+
+reader: Reader = undefined,
+writer: Writer = undefined,
+
 // The current transation state, this is whatever the last ReadyForQuery
 // message told us
 state: State,
 
-reader: Reader,
+pub const InitError = Allocator.Error || ConnectError;
 
-pub const InitError = Allocator.Error || Stream.InitError || Reader.InitError;
-
-pub fn init(allocator: mem.Allocator, io: Io, config: Config) InitError!*@This(){
+pub fn init(
+    allocator: Allocator,
+    io: Io,
+    host: []const u8,
+    port: ?u16,
+    sslmode: TLS,
+    username: []const u8,
+    password: ?[]const u8,
+    database: []const u8,
+    application_name: []const u8,
+    slot: []const u8,
+    publication: []const u8,
+    opts: Opts,
+    ) InitError!*@This(){
     var self = try allocator.create(@This());
     errdefer allocator.destroy(self);
 
     self.* = .{
         .allocator = allocator,
         .io = io,
-        .config = config,
+        .host = host,
+        .port = port,
+        .sslmode = sslmode,
+        .username = username,
+        .password = password,
+        .database = database,
+        .application_name = application_name,
+        .slot = slot,
+        .publication = publication,
+        .opts = opts,
         .server_status = .ReadyForQuery,
         .parser = .init(allocator),
         .err = null,
-        .reader = undefined,
         .stream = null,
         .err_data = null,
         .state = .init,
@@ -124,27 +151,27 @@ pub fn cancel(c: *Client) void {
     c.stream.?.shutdown(.recv) catch {};
 }
 
-pub const StartFlowError = Reader.StartWALFlowError || EnsureStreamError;
+pub const StartFlowError = protocol.StartReplication.Error || EnsureStreamError;
 
-pub fn startFlow(c: *Client, wal: []const u8, timeout_ms: i32) StartFlowError!void {
+pub fn startFlow(c: *Client) StartFlowError!void {
     try c.ensureStream();
 
-    try c.reader.startWALFlow(wal, timeout_ms);
+    try protocol.StartReplication.write(&c.writer, c.slot, c.publication);
 }
 
-pub const EndFlowError = Reader.EndWALFlowError || EnsureStreamError;
+pub const EndFlowError = protocol.EndReplication.Error || EnsureStreamError;
 
-pub fn endFlow(c: *Client, wal: []const u8) EndFlowError!void {
+pub fn endFlow(c: *Client) EndFlowError!void {
     try c.ensureStream();
 
-    try c.reader.endWALFlow(wal);
+    try protocol.EndReplication.write(&c.writer, c.slot);
 }
 
 pub const ReadWALError = error{
 PostgresReplicationError,
 TransactionErrorState,
 TransactionStateUnknown,
-} || Reader.NextError || Parser.Error || Allocator.Error || SendStandbyStatusUpdateError || Io.Writer.Error || EnsureStreamError;
+} || Reader.ReadError || Parser.Error || Allocator.Error || Stream.WriteAllError || EnsureStreamError;
 
 pub fn readWAL(c: *Client) !?Transaction {
     try c.ensureStream();
@@ -152,9 +179,9 @@ pub fn readWAL(c: *Client) !?Transaction {
     var transaction: ?Transaction = null;
 
     while(true) {
-        const msg = c.reader.next() catch |err| {
+        const msg = c.reader.read() catch |err| {
             switch (err) {
-                error.Timeout => {
+                Stream.ReadWithTimeoutError.ConnectionTimedOut => {
                     if (transaction == null) {
                         return err;
                     }
@@ -215,13 +242,13 @@ pub fn readWAL(c: *Client) !?Transaction {
                                 if (lsn > c.last_lsn) {
                                     c.last_lsn = lsn;
 
-                                    try c.sendStandbyStatusUpdate(lsn, server_timestamp);
+                                    try protocol.StandbyStatusUpdate.write(&c.writer, lsn, server_timestamp);
 
                                     return transaction.?;
                                 }
                             } else {
                                 if (start_lsn > c.last_lsn) {
-                                    try c.sendStandbyStatusUpdate(start_lsn, server_timestamp);
+                                    try protocol.StandbyStatusUpdate.write(&c.writer, start_lsn, server_timestamp);
 
                                     c.last_lsn = start_lsn;
                                 }
@@ -253,9 +280,10 @@ pub fn readWAL(c: *Client) !?Transaction {
             },
             'E' => {
                 const pg_err = Error.init(msg.data);
+
                 std.log.debug("{s}", .{ pg_err.code});
-                const err_msg = try c.allocator.print("Error from server! Code: {s}, Message: {s}\n", .{pg_err.code, pg_err.message});
-                try std.Io.File.stderr().writeStreamingAll(c.io, err_msg);
+                std.log.err("Error from server! Code: {s}, Message: {s}\n", .{pg_err.code, pg_err.message});
+
                 return ReadWALError.PostgresReplicationError;
             },
             'c' => {
@@ -295,54 +323,27 @@ pub fn readWAL(c: *Client) !?Transaction {
     }
 }
 
-pub const SendStandbyStatusUpdateError = WriteError;
-
-pub fn sendStandbyStatusUpdate(c: *Client, last_lsn: u64, server_timestamp: i64) SendStandbyStatusUpdateError!void {
-    var buf: [34]u8 = undefined;
-    buf[0] = 'r';
-    std.mem.writeInt(u64, buf[1..9], last_lsn, .big); // received
-    std.mem.writeInt(u64, buf[9..17], last_lsn, .big); // flushed
-    std.mem.writeInt(u64, buf[17..25], last_lsn, .big); // applied
-
-    // Echo the server's timestamp to avoid needing OS clock functions
-    std.mem.writeInt(i64, buf[25..33], server_timestamp, .big);
-    buf[33] = 0; // reply requested
-
-    var msg_lenbuf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &msg_lenbuf, 34 + 4, .big);
-    try c.write("d");
-    try c.write(&msg_lenbuf);
-    try c.write(&buf);
-}
-
-pub const WriteError = Stream.WriteAllError;
-
-pub fn write(c: *Client, data: []const u8) WriteError!void {
-    try c.ensureStream();
-    c.stream.?.writeAll(data) catch |err| {
-        c.state = .fail;
-        return err;
-    };
-}
-
 pub const SendCopyDoneError = protocol.CopyDone.WriteError;
 
 pub fn sendCopyDone(c: *Client) SendCopyDoneError!void {
     try protocol.CopyDone.write(&c.stream);
 }
 
-pub const ConnectError = InitError || AuthError;
+pub const ConnectError = Stream.InitError || AuthError;
 
 pub fn connect(c: *Client) ConnectError!void {
     c.stream = try Stream.init(c.allocator, c.io, .{
-        .host = c.config.host,
-        .port = c.config.port,
-        .tls = c.config.sslmode,
+        .host = c.host,
+        .port = c.port,
+        .tls = c.sslmode,
     });
-    errdefer c.stream.deinit(c.allocator);
+    errdefer c.stream.?.deinit(c.allocator);
 
-    c.reader = try Reader.init(c.allocator, c.stream);
-    errdefer c.reader.deinit();
+    var stream_reader = c.stream.?.reader(&c.read_buffer);
+    var stream_writer = c.stream.?.writer(&c.write_buffer);
+
+    c.reader = .init(&stream_reader.interface);
+    c.writer = .init(&stream_writer.interface);
 
     try c.auth();
 
@@ -352,25 +353,17 @@ pub fn connect(c: *Client) ConnectError!void {
 pub const AuthError = error{
 UnableToAuthenticate,
 UnexpectedDBMessage,
-} || SaslAuthError || Md5PasswordAuthError || PasswordAuthError || Reader.NextError || protocol.AuthenticationRequest.ParseError || protocol.StartupMessage.WriteError || EnsureStreamError;
+} || SaslAuthError || Md5PasswordAuthError || PasswordAuthError || Reader.ReadError || protocol.AuthenticationRequest.ParseError || protocol.StartupMessage.WriteError || EnsureStreamError;
 
 pub fn auth(c: *Client) AuthError!void {
     try c.ensureStream();
-    c.reader.startFlow(c.config.timeout_ms);
-
-    // ignore errors on endFlow, because it's troublesome to handle, and only
-    // something really bad (like OOM) can happen, and that'll surface again
-    // as soon as the app tries to use the connection.
-    defer c.reader.endFlow() catch |err| {
-        std.debug.print("Error: unable to end flow: {s}\n", .{@errorName(err)});
-    };
 
     // write our startup message
     try protocol.StartupMessage.write(c.allocator, &c.stream.?, .{
-        .username = c.config.username,
-        .database = c.config.database,
-        .application_name = c.config.application_name,
-        .startup_parameters = c.config.startup_parameters
+        .username = c.username,
+        .database = c.database,
+        .application_name = c.application_name,
+        .startup_parameters = c.startup_parameters
     });
 
     const init_msg = try c.reader.next();
@@ -386,7 +379,7 @@ pub fn auth(c: *Client) AuthError!void {
         .ok => return,
         .sasl => |sasl| try c.saslAuth(sasl),
         .md5 => |salt| try c.md5PasswordAuth(salt),
-        .password => try c.passwordAuth(c.config.password),
+        .password => try c.passwordAuth(c.password),
     }
 
     const final_msg = try c.reader.next();
@@ -419,7 +412,7 @@ const SaslAuthError = error{
 UnexpectedSha,
 UnableToAuthenticate,
 InvalidSASLFlow,
-} || Reader.NextError || SetErrError
+} || Reader.ReadError || SetErrError
 || protocol.SASLInitialResponse.WriteError || protocol.AuthenticationSASLContinue.ParseError || protocol.SASLResponse.WriteError || protocol.AuthenticationSASLFinal.ParseError
 || SASL.Error || SASL.ServerResponseError || SASL.ClientFinalMessageError || SASL.VerifyServerFinalError || EnsureStreamError;
 
@@ -432,7 +425,7 @@ fn saslAuth(c: *Client, request: protocol.AuthenticationRequest.SASL) SaslAuthEr
     defer sasl.deinit();
 
     // send the client initial response
-    try protocol.SASLInitialResponse.write(c.allocator, &c.stream.?, sasl.client_first_message, "SCRAM-SHA-256");
+    try protocol.SASLInitialResponse.write(&c.writer, sasl.client_first_message, "SCRAM-SHA-256");
 
     // read the server continue response
     const init_msg = try c.reader.next();
@@ -447,9 +440,9 @@ fn saslAuth(c: *Client, request: protocol.AuthenticationRequest.SASL) SaslAuthEr
     try sasl.serverResponse(continue_data);
 
     // send the client final response
-    const client_final_message = try sasl.clientFinalMessage(c.config.password orelse "");
+    const client_final_message = try sasl.clientFinalMessage(c.password orelse "");
     defer c.allocator.free(client_final_message);
-    try protocol.SASLResponse.write(c.allocator, &c.stream.?, client_final_message);
+    try protocol.SASLResponse.write(&c.writer, client_final_message);
 
     // read the server final response
     const msg = try c.reader.next();
@@ -460,7 +453,7 @@ fn saslAuth(c: *Client, request: protocol.AuthenticationRequest.SASL) SaslAuthEr
         },
         else => return SaslAuthError.InvalidSASLFlow,
     }
-    const final_data = try protocol.AuthenticationSASLFinal.parse(msg.data);
+    const final_data = protocol.AuthenticationSASLFinal.parse(msg.data);
     try sasl.verifyServerFinal(final_data);
 }
 
@@ -470,8 +463,8 @@ fn md5PasswordAuth(c: *Client, salt: []const u8) Md5PasswordAuthError!void {
     var hash: [16]u8 = undefined;
 
     var hasher = std.crypto.hash.Md5.init(.{});
-    hasher.update(c.config.password orelse "");
-    hasher.update(c.config.username);
+    hasher.update(c.password orelse "");
+    hasher.update(c.username);
     hasher.final(&hash);
 
     const hex_hash = std.fmt.bytesToHex(&hash, .lower);
@@ -490,7 +483,7 @@ const PasswordAuthError = protocol.PasswordMessage.WriteError || EnsureStreamErr
 fn passwordAuth(c: *Client, password: ?[]const u8) PasswordAuthError!void {
     try c.ensureStream();
 
-    try protocol.PasswordMessage.write(c.allocator, &c.stream.?, password orelse "");
+    try protocol.PasswordMessage.write(&c.writer, password orelse "");
 }
 
 pub const ReadError = EnsureStreamError || Reader.Error;
@@ -498,7 +491,7 @@ pub const ReadError = EnsureStreamError || Reader.Error;
 pub fn read(c: *Client) ReadError!Reader.Message {
     try c.ensureStream();
     while (true) {
-        const msg = c.reader.next() catch |err| {
+        const msg = c.reader.read() catch |err| {
             c.state = .fail;
             return err;
         };
