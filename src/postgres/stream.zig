@@ -58,9 +58,10 @@ pub fn init(allocator: Allocator, io: Io, host: []const u8, port: ?u16, tls: TLS
     }
 
     var stream: Stream = .{
+        .io = io,
         .ssl_ctx = null,
         .stream = io_stream,
-        .io = io,
+        .timeout_ms = config.timeout_ms
     };
 
     if (is_unix == false and tls != .off)  {
@@ -153,7 +154,7 @@ pub fn readWithTimeout(s: *Stream, buffer: []u8) ReadWithTimeoutError!usize {
     return ReadWithTimeoutError.Unexpected;
 }
 
-pub const ReadError = SSL.ReadError || net.Stream.Reader.Error;
+pub const ReadError = Io.Reader.Error || SSL.ReadError || net.Stream.Reader.Error;
 
 pub fn read(self: *Stream, buf: []u8) ReadError!usize {
     if (buf.len == 0) return 0;
@@ -165,7 +166,7 @@ pub fn read(self: *Stream, buf: []u8) ReadError!usize {
         break :blk try self.stream.read(self.io, &vecs);
     };
 
-    if (n == 0) return error.EndOfStream;
+    if (n == 0) return ReadError.EndOfStream;
 
     return n;
 }
@@ -360,30 +361,40 @@ test "stream: connect to localhost" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var stream = try Stream.init(allocator, io, .{
-        .host = "localhost",
-        .port = 5432,
-        .tls = .off,
-    });
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+
+    var stream = try Stream.init(
+    allocator,
+    io,
+    "localhost",
+    5432,
+    .off,
+    .{});
     defer stream.deinit(allocator);
 
-    var buf: [4096]u8 = undefined;
+    var stream_writer = stream.writer(buffer);
 
-    try protocol.StartupMessage.write(allocator, &stream, .{
-        .username = "postgres",
-        .database = "db",
-        .application_name = "Ergo test",
-        .startup_parameters = null 
-    });
+    try protocol.StartupMessage.write(
+    &stream_writer.interface,
+    "postgres",
+    "db",
+    "Ergo test",
+    null
+    );
 
-    _ = try stream.read(&buf);
+    var read_buffer: [4096]u8 = undefined;
+    _ = try stream.read(&read_buffer);
 
-    try testing.expectEqual('R', buf[0]);
+    try testing.expectEqual('R', read_buffer[0]);
 }
 
 test "stream: connect to socket" {
     const allocator = testing.allocator;
     const io = testing.io;
+
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
 
     var database = try phantom.Phantom.init(allocator, io, "./test/template.db", "/tmp/ergo", .{
         .log_level = .{
@@ -397,25 +408,29 @@ test "stream: connect to socket" {
     const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
     defer allocator.free(socket);
 
-    var stream = try Stream.init(allocator, io, .{
-        .host = socket,
-        .port = null,
-        .tls = .off
-    });
+    var stream = try Stream.init(
+    allocator,
+    io,
+    socket,
+    null,
+    .off,
+    .{});
     defer stream.deinit(allocator);
 
-    var buf: [4096]u8 = undefined;
+    var stream_writer = stream.writer(buffer);
 
-    try protocol.StartupMessage.write(allocator, &stream, .{
-        .username = "postgres",
-        .database = "db",
-        .application_name = "Ergo test",
-        .startup_parameters = null 
-    });
+    try protocol.StartupMessage.write(
+    &stream_writer.interface,
+    "postgres",
+    "db",
+    "Ergo test",
+    null 
+    );
 
-    _ = try stream.read(&buf);
+    var read_buffer: [4096]u8 = undefined;
+    _ = try stream.read(&read_buffer);
 
-    try testing.expectEqual('R', buf[0]);
+    try testing.expectEqual('R', read_buffer[0]);
 }
 
 test "cancel stream while read" {
@@ -434,11 +449,13 @@ test "cancel stream while read" {
     const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
     defer allocator.free(socket);
 
-    var stream = try Stream.init(allocator, io, .{ 
-        .host = socket,
-        .port = null,
-        .tls = .off
-    });
+    var stream = try Stream.init(
+    allocator,
+    io, 
+    socket,
+    null,
+    .off,
+    .{});
     defer allocator.free(stream.buffer);
 
     const socket_handle = stream.stream.socket.handle;

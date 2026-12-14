@@ -287,3 +287,5 @@ fn isHostName(host: []const u8) bool {
     }
     return std.mem.findNone(u8, host, "0123456789.") != null;
 }
+
+// todo: testing (KSWA)

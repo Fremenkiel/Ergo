@@ -35,7 +35,7 @@ pub const Error = Stream.ReadWithTimeoutError;
 pub fn read(r: *Reader) Error!Message {
     // type byte
     const message_type = try r.inner.takeByte();
-    const message_length = mem.readInt(u32, r.inner.take(4), .big);
+    const message_length = mem.readInt(u32, try r.inner.take(4), .big);
     const message = try r.inner.take(message_length);
 
     return .{
@@ -172,12 +172,12 @@ const t = @import("t.zig");
 test "Reader: next" {
     const allocator = testing.allocator;
 
-    var buffer = try allocator.alloc(u8, 512);
+    const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
     {
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -188,8 +188,8 @@ test "Reader: next" {
     }
 
     {
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -201,8 +201,8 @@ test "Reader: next" {
     }
 
     {
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -212,13 +212,13 @@ test "Reader: next" {
         try testing.expectEqual(1, msg.type);
         try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 19 }, msg.data);
         // optimization, resets pos to 0 since we read an exact message
-        try testing.expectEqual(0, reader.pos);
+        try testing.expectEqual(0, reader.inner.seek);
     }
 
     {
         // partial 2nd message, but closed without all the data
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -227,13 +227,13 @@ test "Reader: next" {
         const msg = try reader.read();
         try testing.expectEqual(1, msg.type);
         try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 19 }, msg.data);
-        try testing.expectError(Reader.NextError.Closed, reader.next());
+        try testing.expectError(Reader.Error.EndOfStream, reader.read());
     }
 
     {
         // 2 full messages, 2nd message has no data
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -250,8 +250,8 @@ test "Reader: next" {
 
     {
         // 2 full messages, 2nd message has data
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -268,8 +268,8 @@ test "Reader: next" {
 
     {
         // 2 full messages, split across packets
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -287,8 +287,8 @@ test "Reader: next" {
 
     {
         // not enough room in buffer for header of 2nd message
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -307,8 +307,8 @@ test "Reader: next" {
 
     {
         // not enough room in buffer for header of 2nd message across multiple callss
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -333,7 +333,7 @@ test "Reader: fuzz" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var buffer = try allocator.alloc(u8, 512);
+    const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
     var r = t.getRandom(io);
@@ -342,8 +342,8 @@ test "Reader: fuzz" {
     const messages = [_]u8{ 1, 0, 0, 0, 4, 2, 0, 0, 0, 5, 1, 3, 0, 0, 0, 6, 1, 2, 4, 0, 0, 0, 24, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 5, 0, 0, 0, 8, 1, 2, 3, 4, 6, 0, 0, 0, 9, 1, 2, 3, 4, 5, 7, 0, 0, 0, 10, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 11, 1, 2, 3, 4, 5, 6, 7, 9, 0, 0, 0, 25, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
 
     for (0..400) |_| {
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -409,7 +409,7 @@ test "Reader: fuzz" {
                 try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 }, msg.data);
             }
 
-            try testing.expectError(Error.ConnectionClosed, reader.read());
+            try testing.expectError(Error.EndOfStream, reader.read());
         }
     }
 }
@@ -417,12 +417,12 @@ test "Reader: fuzz" {
 test "Reader: dynamic" {
     const allocator = testing.allocator;
 
-    var buffer = try allocator.alloc(u8, 512);
+    const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
     {
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -435,8 +435,8 @@ test "Reader: dynamic" {
     }
 
     {
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -453,8 +453,8 @@ test "Reader: dynamic" {
     }
 
     {
-        var writer = Io.Writer.fixed(&buffer);
-        var fixed_reader = Io.Reader.fixed(&buffer);
+        var writer = Io.Writer.fixed(buffer);
+        var fixed_reader = Io.Reader.fixed(buffer);
 
         var reader = Reader.init(&fixed_reader);
 
@@ -479,7 +479,7 @@ test "Reader: read with timeout" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var buffer = try allocator.alloc(u8, 1);
+    const buffer = try allocator.alloc(u8, 1);
     defer allocator.free(buffer);
 
     var database = try phantom.Phantom.init(allocator, io, "./test/template.db", "/tmp/ergo", .{
@@ -507,8 +507,8 @@ test "Reader: read with timeout" {
 
     stream.stream.socket.handle = pipes[0];
 
-    var stream_reader = stream.reader(&buffer);
-    var reader = Reader.init(&stream_reader);
+    var stream_reader = stream.reader(buffer);
+    var reader = Reader.init(&stream_reader.interface);
 
     try testing.expectError(error.Timeout, reader.read());
 }

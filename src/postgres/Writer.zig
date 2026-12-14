@@ -12,7 +12,7 @@ const assert = std.debug.assert;
 const phantom = @import("phantom");
 
 const packet = @import("packet.zig");
-const Stream = @import("stream.zig").Stream;
+const Stream = @import("Stream.zig");
 const types = @import("types.zig");
 
 pub const Writer = @This(); 

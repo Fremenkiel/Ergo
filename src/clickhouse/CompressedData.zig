@@ -1,7 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const lz4 = @import("compression/lz4.zig");
+const compression = @import("compression/root.zig");
+const Lz4 = compression.Lz4;
 
 pub const CompressedData = @This();
 
@@ -10,7 +11,7 @@ uncompressed_size: usize,
 compressed_size: usize,
 data: []const u8,
 
-pub const Error = lz4.CompressError;
+pub const Error = Lz4.Error;
 
 pub fn compress(allocator: Allocator, data: []const u8, method: CompressionMethod) Error!CompressedData {
     switch (method) {
@@ -23,7 +24,7 @@ pub fn compress(allocator: Allocator, data: []const u8, method: CompressionMetho
             };
         },
         .LZ4 => {
-            const compressed = try lz4.compress(allocator, data);
+            const compressed = try Lz4.compress(allocator, data);
             return CompressedData{
                 .method = .LZ4,
                 .uncompressed_size = data.len,

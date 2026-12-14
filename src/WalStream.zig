@@ -1,9 +1,11 @@
 const std = @import("std");
-const Io = std.Io;
 const mem = std.mem;
 const testing = std.testing;
-
 const posix = std.posix;
+
+const Io = std.Io;
+const Allocator = mem.Allocator;
+
 const assert = std.debug.assert;
 
 const postgres = @import("postgres/root.zig");
@@ -16,10 +18,6 @@ const Transaction = @import("Transaction.zig");
 pub const sync_marker_str = "SYNC_MARKER_REACHED";
 pub const submit_marker_str = "CH_DATA_SUBMITTED_MARKER";
 
-pub const WalStreamError = error{
-FailedWhileShutdown,
-};
-
 const StreamStatus = enum(u8) {
     Idle = 0,
     AwaitingData = 1,
@@ -28,188 +26,191 @@ const StreamStatus = enum(u8) {
     Failed = 4,
 };
 
-pub const WalStream = WalStreamT(clickhouse.Client, postgres.Client, ConnectionManager);
+pub const WalStream = @This();
 
-pub fn WalStreamT(comptime StreamChClient: type, comptime StreamPgClient: type, comptime StreamConnectionManager: type) type {
-    return struct {
-        allocator: mem.Allocator,
-        io: Io,
+allocator: Allocator,
+io: Io,
 
-        clickhouse_client: *StreamChClient,
-        postgres_client: *StreamPgClient,
-        connection_manager: *StreamConnectionManager,
+clickhouse_client: *clickhouse.Client,
+postgres_client: *postgres.Client,
+connection_manager: *ConnectionManager,
 
-        duration: Io.Duration,
-        last_write_timestamp: Io.Timestamp,
-        log_array: std.ArrayList(Transaction) = .empty,
+duration: Io.Duration,
+last_write_timestamp: Io.Timestamp,
+log_array: std.ArrayList(Transaction) = .empty,
 
-        status: StreamStatus = .Idle,
+status: StreamStatus = .Idle,
 
-        // only used for running child process tests 
-        transaction_received_barrier: ?*test_hooks.TransactionReceivedBarrier = null,
+// only used for running child process tests 
+transaction_received_barrier: ?*test_hooks.TransactionReceivedBarrier = null,
 
-        pub fn init(
-        allocator: mem.Allocator,
-        io: Io,
-        clickhouse_client: *StreamChClient,
-        postgres_client: *StreamPgClient,
-        connection_manager: *StreamConnectionManager,
-        duration: ?i64,
-        barrier: ?*test_hooks.TransactionReceivedBarrier
-        ) @This() {
-            return .{
-                .allocator = allocator,
-                .io = io,
-                .duration = Io.Duration.fromMilliseconds(duration orelse 500),
-                .last_write_timestamp = Io.Clock.real.now(io),
-                .clickhouse_client = clickhouse_client,
-                .connection_manager = connection_manager,
-                .postgres_client = postgres_client,
-                .transaction_received_barrier = barrier,
-            };
-        }
-
-        pub fn deinit(self: *@This()) void {
-            self.log_array.clearAndFree(self.allocator);
-            self.log_array.deinit(self.allocator);
-
-            self.postgres_client.cancel();
-            self.postgres_client.deinit();
-
-            self.clickhouse_client.disconnect();
-            self.clickhouse_client.deinit();
-        }
-
-        pub fn startStreaming(self: *@This()) !void {
-            self.postgres_client.startFlow() catch {
-                try self.connection_manager.reportDisconnectAndWait();
-                try self.postgres_client.reconnect();
-
-                try self.postgres_client.startFlow();
-            };
-        }
-
-        pub fn endStreaming(self: *@This()) !void {
-            return self.postgres_client.endFlow();
-        }
-
-        pub fn stream(self: *@This(), shutdown_event: *Io.Event) !void {
-            while (true) {
-                const duration_passed = self.last_write_timestamp.addDuration(self.duration).toMilliseconds() < Io.Clock.real.now(self.io).toMilliseconds();
-                if ((shutdown_event.isSet() or duration_passed) and self.log_array.items.len > 0) {
-                    try self.flush();
-                }
-
-                if (shutdown_event.isSet()) {
-                    switch (self.status) {
-                        .Idle => {
-                            shutdown_event.reset();
-                            return;
-                        },
-                        .CopyData => {
-                            try self.postgres_client.sendCopyDone();
-                            self.status = .CopyDone;
-                        },
-                        .Failed => {
-                            return WalStreamError.FailedWhileShutdown;
-                        },
-                        .AwaitingData => {},
-                        .CopyDone => {},
-                    }
-                }
-
-                var response = self.postgres_client.readWAL() catch |err| {
-                    switch (err) {
-                        error.WouldBlock, error.Timeout => {
-                            continue; 
-                        },
-                        else => {
-                            std.log.debug("Got error: {s}", .{@errorName(err)});
-                            try self.connection_manager.reportDisconnectAndWait();
-                            try self.postgres_client.reconnect();
-                            // try self.pg_client.startFlow(read_timeout_ms);
-                            std.log.info("connection regained\n", .{});
-                            continue;
-                        }
-                    }
-                    return err;
-                };
-                defer {
-                    if (response) |*tx| {
-                        tx.deinit(self.allocator);
-                    }
-                }
-
-                switch (self.postgres_client.server_status) {
-                    postgres.packet.ServerPacket.XLogData => {
-                        if (self.status != .CopyData) self.status = .CopyData;
-                        
-                        if (response) |*tx| {
-                            if (tx.rows.items.len > 0) {
-                                if (self.transaction_received_barrier) |barrier| {
-                                    try barrier.reach(self.io, shutdown_event);
-                                }
-
-                                const transaction = try tx.copy(self.allocator);
-                                try self.log_array.append(self.allocator, transaction);
-                            }
-                        }
-                        // if (response) |*tx| {
-                        //     if (tx.rows.items.len > 0) {
-                        //         // Test hook
-                        //         if (self.is_test) {
-                        //             var marker_idx: ?usize = null;
-                        //             for (tx.rows.items, 0..) |*row, i| {
-                        //                 if (std.mem.eql(u8, "public.test_sync_marker", row.table_name)) {
-                        //                     marker_idx = i;
-                        //                     break;
-                        //                 }
-                        //             }
-                        //
-                        //             if (marker_idx) |idx| {
-                        //                 _ = tx.rows.orderedRemove(idx);
-                        //                 try std.Io.File.stdout().writeStreamingAll(self.io, sync_marker_str);
-                        //                 try Io.File.stdout().writeStreamingAll(self.io, "\n");
-                        //
-                        //                 try shutdown_event.wait(self.io);
-                        //             }
-                        //         }
-                        //
-                        //         const transaction = try tx.copy(self.allocator);
-                        //         try self.log_array.append(self.allocator, transaction);
-                        //     }
-                        // }
-
-                    },
-                    postgres.packet.ServerPacket.Keepalive => {},
-                    postgres.packet.ServerPacket.CopyDone => {},
-                    postgres.packet.ServerPacket.CommandComplete => {},
-                    postgres.packet.ServerPacket.ReadyForQuery => {
-                        self.status = .Idle;
-                    },
-                }
-            }
-        }
-
-        pub fn flush(self: *@This()) !void {
-            if (self.log_array.items.len == 0) return;
-
-            try self.clickhouse_client.writeLog(self.log_array.items);
-            for (self.log_array.items) |*entry| entry.deinit(self.allocator);
-            self.log_array.clearRetainingCapacity();
-
-            self.last_write_timestamp = Io.Clock.real.now(self.io);
-
-            // todo: refactor to use test_hook (kevin)
-            // if (self.is_test) {
-            //     try std.Io.File.stdout().writeStreamingAll(self.io, submit_marker_str);
-            //     try Io.File.stdout().writeStreamingAll(self.io, "\n");
-            // }
-        }
+pub fn init(
+allocator: Allocator,
+io: Io,
+clickhouse_client: *clickhouse.Client,
+postgres_client: *postgres.Client,
+connection_manager: *ConnectionManager,
+duration: ?i64,
+barrier: ?*test_hooks.TransactionReceivedBarrier
+        ) WalStream {
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .duration = Io.Duration.fromMilliseconds(duration orelse 500),
+        .last_write_timestamp = Io.Clock.real.now(io),
+        .clickhouse_client = clickhouse_client,
+        .connection_manager = connection_manager,
+        .postgres_client = postgres_client,
+        .transaction_received_barrier = barrier,
     };
 }
 
-var mock_is_shutting_down = std.atomic.Value(bool).init(false);
+pub fn deinit(w: *WalStream) void {
+    w.log_array.clearAndFree(w.allocator);
+    w.log_array.deinit(w.allocator);
+
+    w.postgres_client.deinit();
+
+    w.clickhouse_client.disconnect();
+    w.clickhouse_client.deinit();
+}
+
+pub const StartStreamingError = ConnectionManager.Error || postgres.Client.ReconnectError || postgres.Client.StartFlowError;
+
+pub fn startStreaming(w: *WalStream) StartStreamingError!void {
+    w.postgres_client.startFlow() catch {
+        try w.connection_manager.reportDisconnectAndWait();
+        try w.postgres_client.reconnect();
+
+        try w.postgres_client.startFlow();
+    };
+}
+
+pub const EndStreamingError = postgres.Client.EndFlowError;
+
+pub fn endStreaming(w: *WalStream) EndStreamingError!void {
+    return w.postgres_client.endFlow();
+}
+
+pub const StreamError = error{
+FailedWhileShutdown,
+} || ConnectionManager.Error || postgres.Client.ReconnectError || Allocator.Error;
+
+pub fn stream(w: *WalStream, shutdown_event: *Io.Event) StreamError!void {
+    while (true) {
+        const duration_passed = w.last_write_timestamp.addDuration(w.duration).toMilliseconds() < Io.Clock.real.now(w.io).toMilliseconds();
+        if ((shutdown_event.isSet() or duration_passed) and w.log_array.items.len > 0) {
+            try w.flush();
+        }
+
+        if (shutdown_event.isSet()) {
+            switch (w.status) {
+                .Idle => {
+                    shutdown_event.reset();
+                    return;
+                },
+                .CopyData => {
+                    try w.postgres_client.sendCopyDone();
+                    w.status = .CopyDone;
+                },
+                .Failed => {
+                    return StreamError.FailedWhileShutdown;
+                },
+                .AwaitingData => {},
+                .CopyDone => {},
+            }
+        }
+
+        var response = w.postgres_client.readWAL() catch |err| {
+            switch (err) {
+                error.WouldBlock, error.Timeout => {
+                    continue; 
+                },
+                else => {
+                    std.log.debug("Got error: {s}", .{@errorName(err)});
+                    try w.connection_manager.reportDisconnectAndWait();
+                    try w.postgres_client.reconnect();
+                    // try self.pg_client.startFlow(read_timeout_ms);
+                    std.log.info("connection regained\n", .{});
+                    continue;
+                }
+            }
+            return err;
+        };
+        defer {
+            if (response) |*tx| {
+                tx.deinit(w.allocator);
+            }
+        }
+
+        switch (w.postgres_client.server_status) {
+            postgres.packet.ServerPacket.XLogData => {
+                if (w.status != .CopyData) w.status = .CopyData;
+
+                if (response) |*tx| {
+                    if (tx.rows.items.len > 0) {
+                        if (w.transaction_received_barrier) |barrier| {
+                            try barrier.reach(w.io, shutdown_event);
+                        }
+
+                        const transaction = try tx.copy(w.allocator);
+                        try w.log_array.append(w.allocator, transaction);
+                    }
+                }
+                // if (response) |*tx| {
+                //     if (tx.rows.items.len > 0) {
+                //         // Test hook
+                //         if (self.is_test) {
+                //             var marker_idx: ?usize = null;
+                //             for (tx.rows.items, 0..) |*row, i| {
+                //                 if (std.mem.eql(u8, "public.test_sync_marker", row.table_name)) {
+                //                     marker_idx = i;
+                //                     break;
+                //                 }
+                //             }
+                //
+                //             if (marker_idx) |idx| {
+                //                 _ = tx.rows.orderedRemove(idx);
+                //                 try std.Io.File.stdout().writeStreamingAll(self.io, sync_marker_str);
+                //                 try Io.File.stdout().writeStreamingAll(self.io, "\n");
+                //
+                //                 try shutdown_event.wait(self.io);
+                //             }
+                //         }
+                //
+                //         const transaction = try tx.copy(self.allocator);
+                //         try self.log_array.append(self.allocator, transaction);
+                //     }
+                // }
+
+            },
+            postgres.packet.ServerPacket.Keepalive => {},
+            postgres.packet.ServerPacket.CopyDone => {},
+            postgres.packet.ServerPacket.CommandComplete => {},
+            postgres.packet.ServerPacket.ReadyForQuery => {
+                w.status = .Idle;
+            },
+        }
+    }
+}
+
+pub const FlushError = clickhouse.Client.WriteLogError;
+
+pub fn flush(w: *WalStream) FlushError!void {
+    if (w.log_array.items.len == 0) return;
+
+    try w.clickhouse_client.writeLog(w.log_array.items);
+    for (w.log_array.items) |*entry| entry.deinit(w.allocator);
+    w.log_array.clearRetainingCapacity();
+
+    w.last_write_timestamp = Io.Clock.real.now(w.io);
+
+    // todo: refactor to use test_hook (kevin)
+    // if (self.is_test) {
+    //     try std.Io.File.stdout().writeStreamingAll(self.io, submit_marker_str);
+    //     try Io.File.stdout().writeStreamingAll(self.io, "\n");
+    // }
+}
 
 // test "WalStream: read and parse correctly" {
 //     const allocator = testing.allocator;

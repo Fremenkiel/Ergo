@@ -1,7 +1,9 @@
 const std = @import("std");
 const mem = std.mem;
+
 const Allocator = mem.Allocator;
 const ArrayList = std.ArrayList;
+const Io = std.Io;
 const StringHashMap = std.StringHashMap;
 
 const types = @import("types.zig");
@@ -46,7 +48,7 @@ allocator: Allocator
 }
 
 pub fn deinit(b: *BulkInsert) void {
-    for (b.columns) |*column| {
+    for (&b.columns) |*column| {
         column.data.clearRetainingCapacity();
         column.data.deinit(b.allocator);
 
@@ -59,7 +61,7 @@ pub fn deinit(b: *BulkInsert) void {
         column.array_offset.clearRetainingCapacity();
         column.array_offset.deinit(b.allocator);
     }
-    b.allocator.free(b.columns);
+    // b.allocator.free(b.columns);
 }
 
 pub const AddRowError = error{
@@ -106,26 +108,26 @@ pub const SerializeError = Writer.Error || Allocator.Error;
 
 pub fn serialize(b: *BulkInsert) SerializeError![]u8 {
     var arr = ArrayList(u8).empty;
-    var aw = std.Io.Writer.Allocating.fromArrayList(b.allocator, &arr);
+    var aw = Io.Writer.Allocating.fromArrayList(b.allocator, &arr);
     defer aw.deinit();
 
-    const writer = Writer.init(&aw.writer);
+    var writer = Writer.init(&aw.writer);
 
     // 1. Block info
     try writer.writeVarInt(1);
     try writer.writeInt(u8, 0, .little);
-    try writer.writeVarInt(&aw.writer, 2);
+    try writer.writeVarInt(2);
     try writer.writeInt(i32, -1, .little);
-    try writer.writeVarInt(&aw.writer, 0);
+    try writer.writeVarInt(0);
 
     // 2. Columns and rows
-    try writer.writeVarInt(&aw.writer, b.columns.len);
-    try writer.writeVarInt(&aw.writer, b.current_row);
+    try writer.writeVarInt(b.columns.len);
+    try writer.writeVarInt(b.current_row);
 
     // 3. For each column
     for (b.columns) |col| {
-        try writer.writeString(&aw.writer, col.name);
-        try writer.writeString(&aw.writer, col.type_name);
+        try writer.writeString(col.name);
+        try writer.writeString(col.type_name);
 
         switch (col.type) {
             .LowCardinality => {
@@ -209,24 +211,17 @@ fn addValue(b: *BulkInsert, column: *Column, value: Value) AddValueError!void {
 pub const WriteVarIntToListError = Allocator.Error;
 
 fn writeVarIntToList(b: *BulkInsert, list: *std.ArrayList(u8), value: u64) WriteVarIntToListError!void {
+    try list.ensureUnusedCapacity(b.allocator, 10);
+
     var v = value;
-    var buf: [10]u8 = undefined;
-    var i: usize = 0;
-    while (true) {
-        var byte: u8 = @truncate(v);
-        byte &= 0x7F;
-        v >>= 7;
-        if (v != 0) {
-            byte |= 0x80;
-            buf[i] = byte;
-            i += 1;
-        } else {
-            buf[i] = byte;
-            i += 1;
-            break;
-        }
+
+    while (v >= 0x80) : (v >>= 7) {
+        list.appendAssumeCapacity(
+            @as(u8, @truncate(v)) | 0x80,
+        );
     }
-    try list.appendSlice(b.allocator, buf[0..i]);
+
+    list.appendAssumeCapacity(@intCast(v));
 }
 
 pub const AddArrayError = AddValueError;
@@ -237,8 +232,8 @@ fn addArray(b: *BulkInsert, column: *Column, values: []const Value) AddArrayErro
     }
 }
 
-fn reset(b: *BulkInsert) void {
-    for (b.columns) |*column| {
+pub fn reset(b: *BulkInsert) void {
+    for (&b.columns) |*column| {
         column.data.clearRetainingCapacity();
     }
     b.current_row = 0;

@@ -1,12 +1,13 @@
 const std = @import("std");
-
-const Io = std.Io;
 const mem = std.mem;
 
+const Io = std.Io;
+
 const config = @import("config/root.zig");
-const ergo = @import("ergo.zig");
 const postgres = @import("postgres/root.zig");
 const ssl = @import("ssl");
+
+const Ergo = @import("Ergo.zig");
 
 pub const ConnectionStates = enum {
     streaming,
@@ -25,7 +26,9 @@ cond_streaming: Io.Condition,
 cond_probing: Io.Condition,
 state: ConnectionStates,
 
-pub fn init(allocator: mem.Allocator, io: Io, postgres_config: postgres.Client.Config) @This() {
+pub const Error = Io.Cancelable;
+
+pub fn init(allocator: mem.Allocator, io: Io, postgres_config: postgres.Client.Config) ConnectionManager {
     return .{
         .allocator = allocator,
         .io = io,
@@ -37,7 +40,9 @@ pub fn init(allocator: mem.Allocator, io: Io, postgres_config: postgres.Client.C
     };
 }
 
-fn sleep(c: *ConnectionManager, backoff_ms: u64, max_backoff_ms: u64) !u64 {
+
+
+fn sleep(c: *ConnectionManager, backoff_ms: u64, max_backoff_ms: u64) Error!u64 {
     try Io.sleep(c.io, Io.Duration{ .nanoseconds = backoff_ms * std.time.ns_per_ms }, .real);
     if (backoff_ms < max_backoff_ms) {
         return backoff_ms * 2;
@@ -45,7 +50,7 @@ fn sleep(c: *ConnectionManager, backoff_ms: u64, max_backoff_ms: u64) !u64 {
     return backoff_ms;
 }
 
-pub fn runProber(c: *ConnectionManager) anyerror!void {
+pub fn runProber(c: *ConnectionManager) Error!void {
     var backoff_ms: u64 = 100;
     const max_backoff_ms: u64 = 10_000;
 
@@ -69,10 +74,10 @@ pub fn runProber(c: *ConnectionManager) anyerror!void {
             c.postgres_config.user,
             c.postgres_config.password,
             c.postgres_config.database,
-            ergo.application_name,
+            Ergo.application_name,
             c.postgres_config.slot,
             c.postgres_config.publication,
-            .{})  catch {
+            .{}) catch {
                 backoff_ms = try c.sleep(backoff_ms, max_backoff_ms);
                 continue;
             };
@@ -90,7 +95,7 @@ pub fn runProber(c: *ConnectionManager) anyerror!void {
     }
 }
 
-pub fn reportDisconnectAndWait(c: *ConnectionManager) !void {
+pub fn reportDisconnectAndWait(c: *ConnectionManager) Error!void {
     try c.mutex.lock(c.io);
     defer c.mutex.unlock(c.io);
 

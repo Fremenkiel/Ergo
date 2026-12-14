@@ -1,12 +1,15 @@
 const std = @import("std");
-const Io = std.Io;
 const mem = std.mem;
+
+const Io = std.Io;
 const Allocator = mem.Allocator;
 
 pub const Transaction = @This();
 
 meta: Meta,
 rows: std.ArrayList(Row),
+
+pub const Error = Allocator.Error;
 
 pub const empty: Transaction = .{
     .meta = .empty,
@@ -32,7 +35,7 @@ pub fn clearAndFree(self: *Transaction, allocator: Allocator) void {
     self.rows.clearAndFree(allocator);
 }
 
-pub fn copy(self: *Transaction, allocator: Allocator) !Transaction {
+pub fn copy(self: *Transaction, allocator: Allocator) Error!Transaction {
     var copy_rows: std.ArrayList(Row) = .empty;
     try copy_rows.ensureUnusedCapacity(allocator, self.rows.items.len);
 
@@ -52,6 +55,8 @@ pub const Meta = struct {
     user_id: []const u8,
     ip_address: []const u8,
 
+    pub const Error = Allocator.Error;
+
     pub const empty: @This() = .{
         .event_time = undefined,
         .transaction_id = undefined,
@@ -64,7 +69,7 @@ pub const Meta = struct {
         if (self.ip_address.len > 0) allocator.free(self.ip_address);
     }
 
-    pub fn copy(self: *@This(), allocator: Allocator) !@This() {
+    pub fn copy(self: *@This(), allocator: Allocator) Meta.Error!@This() {
         return .{
             .event_time = self.event_time,
             .transaction_id = self.transaction_id,
@@ -79,6 +84,8 @@ pub const Row = struct {
     action: i8,
     columns: std.ArrayList(ColumnChange),
 
+    pub const Error = Allocator.Error;
+
     pub fn deinit(self: *@This(), allocator: Allocator) void {
         allocator.free(self.table_name);
         for (self.columns.items) |*col| { 
@@ -89,7 +96,7 @@ pub const Row = struct {
         self.columns.deinit(allocator);
     }
 
-    pub fn copy(self: *@This(), allocator: Allocator) !@This() {
+    pub fn copy(self: *@This(), allocator: Allocator) Row.Error!@This() {
         var copy_columns: std.ArrayList(ColumnChange) = .empty;
         try copy_columns.ensureUnusedCapacity(allocator, self.columns.items.len);
 
@@ -112,6 +119,8 @@ pub const ColumnChange = struct {
     has_changes: bool,
     is_key: bool,
 
+    pub const Error = Allocator.Error;
+
     pub fn deinit(self: *@This(), allocator: Allocator) void {
         allocator.free(self.column_name);
         if (self.old_value) |val| {
@@ -123,7 +132,7 @@ pub const ColumnChange = struct {
         }
     }
 
-    pub fn copy(self: *@This(), allocator: Allocator) !@This() {
+    pub fn copy(self: *@This(), allocator: Allocator) ColumnChange.Error!@This() {
         return .{
             .column_name = try allocator.dupe(u8, self.column_name),
             .old_value = if (self.old_value) |old_value| try allocator.dupe(u8, old_value) else null,

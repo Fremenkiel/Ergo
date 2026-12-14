@@ -2,7 +2,6 @@ const std = @import("std");
 
 const Io = std.Io;
 const math = std.math;
-const testing = std.testing;
 
 const assert = std.debug.assert;
 
@@ -126,3 +125,7 @@ fn isExpectedId(comptime expected_oids: []const i32, actual: i32) bool {
     }
     return false;
 }
+
+const testing = std.testing;
+
+// todo: tests (KSWA)

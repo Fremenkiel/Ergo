@@ -63,6 +63,7 @@ pub const Config = struct {
         allocator.free(self.clickhouse.database);
         allocator.free(self.clickhouse.user);
         allocator.free(self.clickhouse.password);
+        if (self.clickhouse.sslmode == .verify_full and self.clickhouse.sslmode.verify_full != null) allocator.free(self.clickhouse.sslmode.verify_full.?);
 
         allocator.destroy(self);
     }

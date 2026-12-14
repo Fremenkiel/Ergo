@@ -1,14 +1,14 @@
 const std = @import("std");
+const mem = std.mem;
 
 const Io = std.Io;
-const mem = std.mem;
 const Allocator = mem.Allocator;
-const testing = std.testing;
+const Reader = Io.Reader;
+const Writer = Io.Writer;
 
 const root = @import("root.zig");
 
 const Stream = @import("Stream.zig");
-const Writer = @import("Writer.zig");
 
 const user_key = "user";
 const database_key = "database";
@@ -27,13 +27,15 @@ InvalidStringDelimitor
 pub const StartupMessage = struct {
     const startup_message_protocol: []const u8 = &[_]u8{ 0, 3, 0, 0 };
 
+    pub const Error = Writer.Error;
+
     pub fn write(
     writer: *Writer,
     username: []const u8,
     database: []const u8,
     application_name: []const u8,
     startup_parameters: ?std.hash_map.StringHashMap([]const u8)
-    ) Writer.Error!void {
+    ) Error!void {
         var payload_len: u64 = 4 + 1; // len + end zero
         payload_len += startup_message_protocol.len;
         payload_len += user_key.len + username.len + 2;
@@ -315,12 +317,12 @@ pub const AuthenticationRequest = union(enum) {
 
     pub const ParseError = error{
     AuthNotSupported
-    } || ProtocolError || Io.Reader.Error || ReadOptionalStringError;
+    } || ProtocolError || Reader.Error || ReadOptionalStringError;
 
     pub fn parse(data: []const u8) ParseError!AuthenticationRequest {
         if (data.len < 4) return ParseError.InvalidData;
 
-        var reader = Io.Reader.fixed(data);
+        var reader = Reader.fixed(data);
 
         const code = try reader.takeInt(u32, .big);
         switch (code) {
@@ -397,7 +399,7 @@ pub const AuthenticationSASLContinue = struct {
 
 pub const ReadOptionalStringError = ProtocolError;
 
-fn readOptionalString(reader: *Io.Reader) ReadOptionalStringError!?[]const u8 {
+fn readOptionalString(reader: *Reader) ReadOptionalStringError!?[]const u8 {
     if (reader.bufferedLen() == 0) return null;
 
     const value = reader.takeDelimiter(0) catch {
@@ -409,15 +411,24 @@ fn readOptionalString(reader: *Io.Reader) ReadOptionalStringError!?[]const u8 {
     return value;
 }
 
+const testing = std.testing;
+
 test "StartupMessage: write" {
     const allocator = testing.allocator;
 
     const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
-    var reader = Io.Reader.fixed(buffer);
+    var writer = Writer.fixed(buffer);
+    var reader = Reader.fixed(buffer);
 
-    try StartupMessage.write(&writer, .{ .username = "james", .database = "doe", .application_name = "Ergo test", .startup_parameters = null });
+    try StartupMessage.write(
+    &writer, 
+    "james", 
+    "doe", 
+    "Ergo test", 
+    null
+    );
 
     const startup_protocol_length = try reader.takeInt(u32, .big);
     const startup_protocol_version = try reader.takeInt(u32, .big);
@@ -441,18 +452,19 @@ test "StartupMessage: write" {
     try testing.expectEqualStrings(replication_key, replication_key_value.?);
     try testing.expectEqualStrings(replication_value, replication_value_value.?);
     try testing.expectEqualSlices(u8, &.{0}, try reader.take(1));
-    try testing.expectError(error.EndOfStream, reader.take(1));
+    try testing.expectError(Reader.Error.EndOfStream, reader.take(1));
 }
 
 test "SASLResponse: write" {
     const allocator = testing.allocator;
 
     const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
-    var reader = Io.Reader.fixed(buffer);
+    var writer = Writer.fixed(buffer);
+    var reader = Reader.fixed(buffer);
 
-    try SASLResponse.write(allocator, &writer, "the response");
+    try SASLResponse.write(&writer, "the response");
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);
@@ -461,18 +473,19 @@ test "SASLResponse: write" {
     try testing.expectEqual('p', message_type);
     try testing.expectEqual(16, payload_len);
     try testing.expectEqualStrings("the response", payload);
-    try testing.expectError(error.EndOfStream, reader.takeByte());
+    try testing.expectError(Reader.Error.EndOfStream, reader.takeByte());
 }
 
 test "SASLInitialResponse: write" {
     const allocator = testing.allocator;
 
     const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
-    var reader = Io.Reader.fixed(buffer);
+    var writer = Writer.fixed(buffer);
+    var reader = Reader.fixed(buffer);
 
-    try SASLInitialResponse.write(allocator, &writer, "a sasl response", "SCRAM-SHA-256");
+    try SASLInitialResponse.write(&writer, "a sasl response", "SCRAM-SHA-256");
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);
@@ -485,7 +498,7 @@ test "SASLInitialResponse: write" {
     try testing.expectEqualStrings("SCRAM-SHA-256", mechanism.?);
     try testing.expectEqual(15, response_len);
     try testing.expectEqualStrings("a sasl response", response);
-    try testing.expectError(error.EndOfStream, reader.takeByte());
+    try testing.expectError(Reader.Error.EndOfStream, reader.takeByte());
 
     try testing.expectEqual(@sizeOf(@TypeOf(payload_len)) + mechanism.?.len + @sizeOf(u8) + @sizeOf(@TypeOf(response_len)) + response.len, payload_len);
 }
@@ -494,11 +507,12 @@ test "Query: write" {
     const allocator = testing.allocator;
 
     const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
-    var reader = Io.Reader.fixed(buffer);
+    var writer = Writer.fixed(buffer);
+    var reader = Reader.fixed(buffer);
 
-    try Query.write(allocator, &writer, "select 1");
+    try Query.write(&writer, "select 1");
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);
@@ -507,18 +521,19 @@ test "Query: write" {
     try testing.expectEqual('Q', message_type);
     try testing.expectEqual(13, payload_len);
     try testing.expectEqualStrings("select 1", query.?);
-    try testing.expectError(error.EndOfStream, reader.takeByte());
+    try testing.expectError(Reader.Error.EndOfStream, reader.takeByte());
 }
 
 test "PasswordMessage: write" {
     const allocator = testing.allocator;
 
     const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
-    var reader = Io.Reader.fixed(buffer);
+    var writer = Writer.fixed(buffer);
+    var reader = Reader.fixed(buffer);
 
-    try PasswordMessage.write(allocator, &writer, "gh@nim@");
+    try PasswordMessage.write(&writer, "gh@nim@");
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);
@@ -527,8 +542,7 @@ test "PasswordMessage: write" {
     try testing.expectEqual('p', message_type);
     try testing.expectEqual(12, payload_len);
     try testing.expectEqualStrings("gh@nim@", password.?);
-    try testing.expectError(error.EndOfStream, reader.takeByte());
-
+    try testing.expectError(Reader.Error.EndOfStream, reader.takeByte());
 }
 
 test "CommandComplete: parse" {
@@ -543,7 +557,7 @@ test "CommandComplete: parse" {
         const buf = try allocator.alloc(u8,  12);
         defer allocator.free(buf);
 
-        var writer = Io.Writer.fixed(buf);
+        var writer = Writer.fixed(buf);
 
         try writer.writeAll("CREATE ROLE");
         try writer.writeByte(0);
@@ -558,7 +572,7 @@ test "CommandComplete: rowsAffected" {
     const buf = try allocator.alloc(u8,  512);
     defer allocator.free(buf);
 
-    var writer = Io.Writer.fixed(buf);
+    var writer = Writer.fixed(buf);
 
     {
         try testing.expectError(ProtocolError.InvalidData, CommandComplete.parse(buf[0 .. writer.end]));
@@ -605,7 +619,7 @@ test "AuthenticationRequest: invalid" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
+    var writer = Writer.fixed(buffer);
 
     {
         // empty
@@ -635,7 +649,7 @@ test "AuthenticationRequest: ok" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
+    var writer = Writer.fixed(buffer);
 
     try writer.writeInt(u32, 0, .big);
     const request = try AuthenticationRequest.parse(buffer[0 .. writer.end]);
@@ -648,7 +662,7 @@ test "AuthenticationRequest: password" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
+    var writer = Writer.fixed(buffer);
 
     try writer.writeInt(u32, 3, .big);
     const request = try AuthenticationRequest.parse(buffer[0 .. writer.end]);
@@ -661,7 +675,7 @@ test "AuthenticationRequest: md5" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
+    var writer = Writer.fixed(buffer);
 
     {
         try writer.writeInt(u32, 5, .big);
@@ -686,7 +700,7 @@ test "AuthenticationRequest: sasl with 1 mechanism" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
+    var writer = Writer.fixed(buffer);
 
     {
         try writer.writeInt(u32, 10, .big);
@@ -717,7 +731,7 @@ test "AuthenticationRequest: sasl with multiple including unknown" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
+    var writer = Writer.fixed(buffer);
 
     try writer.writeInt(u32, 10, .big);
     try writer.writeAll("SCRAM-SHA-256-PLUS");
@@ -738,7 +752,7 @@ test "AuthenticationSASLFinal: parse" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
+    var writer = Writer.fixed(buffer);
 
     {
         // too short
@@ -782,7 +796,7 @@ test "AuthenticationSASLContinue: parse" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var writer = Io.Writer.fixed(buffer);
+    var writer = Writer.fixed(buffer);
 
     {
         // too short

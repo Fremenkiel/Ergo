@@ -42,7 +42,7 @@ pub const State = enum {
 };
 
 pub const Opts = struct {
-    startup_parameters: ?std.hash_map.StringHashMap([]const u8),
+    startup_parameters: ?std.hash_map.StringHashMap([]const u8) = null,
 };
 
 allocator: mem.Allocator,
@@ -130,25 +130,15 @@ pub fn init(
 }
 
 pub fn deinit(c: *Client) void {
+    c.disconnect();
+
     if (c.err_data) |err_data| {
         c.allocator.free(err_data);
-    }
-    c.reader.deinit();
-
-    if (c.stream) |*s| {
-        s.sendTerminate(c.io);
     }
 
     c.parser.deinit();
 
     c.allocator.destroy(c);
-}
-
-pub fn cancel(c: *Client) void {
-    // todo: handle this (KSWA)
-    if (c.stream == null) return;
-
-    c.stream.?.shutdown(.recv) catch {};
 }
 
 pub const StartFlowError = protocol.StartReplication.Error || EnsureStreamError;
@@ -171,7 +161,7 @@ pub const ReadWALError = error{
 PostgresReplicationError,
 TransactionErrorState,
 TransactionStateUnknown,
-} || Reader.ReadError || Parser.Error || Allocator.Error || Stream.WriteAllError || EnsureStreamError;
+} || Reader.Error || Parser.Error || Allocator.Error || Stream.WriteAllError || EnsureStreamError;
 
 pub fn readWAL(c: *Client) !?Transaction {
     try c.ensureStream();
@@ -329,6 +319,19 @@ pub fn sendCopyDone(c: *Client) SendCopyDoneError!void {
     try protocol.CopyDone.write(&c.stream);
 }
 
+pub const ReconnectError = ConnectError;
+
+pub fn reconnect(c: *Client) ReconnectError!void {
+    c.disconnect();
+    try c.connect();
+}
+
+pub fn disconnect(c: *Client) void {
+    if (c.stream) |*s| {
+        s.sendTerminate(c.io);
+    }
+}
+
 pub const ConnectError = Stream.InitError || AuthError;
 
 pub fn connect(c: *Client) ConnectError!void {
@@ -353,10 +356,11 @@ pub fn connect(c: *Client) ConnectError!void {
 pub const AuthError = error{
 UnableToAuthenticate,
 UnexpectedDBMessage,
-} || SaslAuthError || Md5PasswordAuthError || PasswordAuthError || Reader.ReadError || protocol.AuthenticationRequest.ParseError || protocol.StartupMessage.WriteError || EnsureStreamError;
+SteamNotInitialized,
+} || SaslAuthError || Md5PasswordAuthError || PasswordAuthError || Reader.Error || protocol.AuthenticationRequest.ParseError || protocol.StartupMessage.Error;
 
 pub fn auth(c: *Client) AuthError!void {
-    try c.ensureStream();
+    if (c.stream == null) return AuthError.SteamNotInitialized;
 
     // write our startup message
     try protocol.StartupMessage.write(c.allocator, &c.stream.?, .{
@@ -412,12 +416,11 @@ const SaslAuthError = error{
 UnexpectedSha,
 UnableToAuthenticate,
 InvalidSASLFlow,
-} || Reader.ReadError || SetErrError
-|| protocol.SASLInitialResponse.WriteError || protocol.AuthenticationSASLContinue.ParseError || protocol.SASLResponse.WriteError || protocol.AuthenticationSASLFinal.ParseError
-|| SASL.Error || SASL.ServerResponseError || SASL.ClientFinalMessageError || SASL.VerifyServerFinalError || EnsureStreamError;
+} || Reader.Error || SetErrError
+|| protocol.SASLInitialResponse.Error || protocol.AuthenticationSASLContinue.ParseError || protocol.SASLResponse.Error || protocol.AuthenticationSASLFinal.ParseError
+|| SASL.Error || SASL.ServerResponseError || SASL.ClientFinalMessageError || SASL.VerifyServerFinalError;
 
 fn saslAuth(c: *Client, request: protocol.AuthenticationRequest.SASL) SaslAuthError!void {
-    try c.ensureStream();
     if (!request.scram_sha_256) {
         return SaslAuthError.UnexpectedSha;
     }
@@ -457,7 +460,7 @@ fn saslAuth(c: *Client, request: protocol.AuthenticationRequest.SASL) SaslAuthEr
     try sasl.verifyServerFinal(final_data);
 }
 
-const Md5PasswordAuthError = PasswordAuthError || Allocator.Error || EnsureStreamError;
+const Md5PasswordAuthError = PasswordAuthError || Allocator.Error;
 
 fn md5PasswordAuth(c: *Client, salt: []const u8) Md5PasswordAuthError!void {
     var hash: [16]u8 = undefined;
@@ -478,11 +481,9 @@ fn md5PasswordAuth(c: *Client, salt: []const u8) Md5PasswordAuthError!void {
     try c.passwordAuth(password);
 }
 
-const PasswordAuthError = protocol.PasswordMessage.WriteError || EnsureStreamError;
+const PasswordAuthError = protocol.PasswordMessage.Error;
 
 fn passwordAuth(c: *Client, password: ?[]const u8) PasswordAuthError!void {
-    try c.ensureStream();
-
     try protocol.PasswordMessage.write(&c.writer, password orelse "");
 }
 

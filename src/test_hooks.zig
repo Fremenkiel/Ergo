@@ -1,25 +1,28 @@
 const std = @import("std");
-   const Io = std.Io;
 
-   pub const transaction_received_marker =
-       "TEST_HOOK transaction_received_before_enqueue";
+const Io = std.Io;
 
-   pub const TransactionReceivedBarrier = struct {
-       armed: bool = true,
+pub const transaction_received_marker =
+"TEST_HOOK transaction_received_before_enqueue";
 
-       pub fn reach(
-           self: *@This(),
-           io: Io,
-           shutdown_event: *Io.Event,
-       ) !void {
-           if (!self.armed) return;
-           self.armed = false;
+pub const TransactionReceivedBarrier = struct {
+    armed: bool = true,
 
-           try Io.File.stdout().writeStreamingAll(
-               io,
-               transaction_received_marker ++ "\n",
-           );
+    pub const Error = Io.Writer.Error || Io.Cancelable;
 
-           try shutdown_event.wait(io);
-       }
-   };
+    pub fn reach(
+    self: *@This(),
+    io: Io,
+    shutdown_event: *Io.Event,
+) Error!void {
+        if (!self.armed) return;
+        self.armed = false;
+
+        try Io.File.stdout().writeStreamingAll(
+        io,
+        transaction_received_marker ++ "\n",
+    );
+
+        try shutdown_event.wait(io);
+    }
+};

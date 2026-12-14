@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const posix = std.posix;
 
 const packet = @import("packet.zig");
 
@@ -47,11 +48,11 @@ pub const ClientHello = struct {
 };
 
 pub const ClientInfo = struct {
-    pub const Error = Writer.Error;
+    pub const Error = Writer.Error || posix.GetHostNameError;
 
     pub fn write(writer: *Writer, query_id: []const u8, initial_user: []const u8, initial_address: []const u8, initial_timestamp: i64, os_user: []const u8, application_name: []const u8) Error!void {
-        var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
-        const hostname = try std.posix.gethostname(&hostname_buf);
+        var hostname_buf: [posix.HOST_NAME_MAX]u8 = undefined;
+        const hostname = try posix.gethostname(&hostname_buf);
 
         try writer.writeInt(u8, 1, .little); // query_kind marker = 1 (init)
         try writer.writeString(initial_user);

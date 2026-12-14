@@ -112,7 +112,7 @@ const CliArgs = struct {
         database:            ?[]const u8 = null,
         user:                ?[]const u8 = null,
         password:            ?[]const u8 = null,
-        secure:              ?bool = null,
+        sslmode:             ?ssl.TLS = null,
     };
 
     const ReplicationArgs = struct {
@@ -136,7 +136,7 @@ const Options = enum {
     @"clickhouse-port",
     @"clickhouse-database",
     @"clickhouse-user",
-    @"clickhouse-secure",
+    @"clickhouse-sslmode",
 
     @"replication-batch-size",
     @"replication-flush-interval-ms",
@@ -205,7 +205,19 @@ pub fn parseArgs(allocator: Allocator, argv: Args) ParseArgsError!CliArgs {
                 .@"clickhouse-port" => args.clickhouse.port = try fmt.parseInt(u16, try nextValue(&it), 10),
                 .@"clickhouse-database" => args.clickhouse.database = try allocator.dupe(u8, try nextValue(&it)),
                 .@"clickhouse-user" => args.clickhouse.user = try allocator.dupe(u8, try nextValue(&it)),
-                .@"clickhouse-secure" => args.clickhouse.secure = true,
+                .@"clickhouse-sslmode" => { 
+                    const value = try nextValue(&it);
+                    var vit = mem.splitScalar(u8, value, '=');
+
+                    const variant = vit.next();
+                    assert(variant != null);
+
+                    const path = if (vit.next()) |p| try allocator.dupe(u8, mem.trim(u8, p, &.{ '"' })) else null;
+
+                    assert(vit.next() == null);
+
+                    args.clickhouse.sslmode = try ssl.TLS.init(variant.?, path);
+                },
 
                 .@"replication-batch-size" => args.replication.batch_size = try fmt.parseInt(u16, try nextValue(&it), 10),
                 .@"replication-flush-interval-ms" => args.replication.flush_interval_ms = try fmt.parseInt(u16, try nextValue(&it), 10),
@@ -266,7 +278,7 @@ test "parse: ensure connect mapping" {
                 "--clickhouse-port", "1234",
                 "--clickhouse-database", "db",
                 "--clickhouse-user", "default",
-                "--clickhouse-secure",
+                "--clickhouse-sslmode", "require",
 
                 "--replication-batch-size", "500",
                 "--replication-flush-interval-ms", "360",
@@ -303,7 +315,7 @@ test "parse: ensure connect mapping" {
         try testing.expectEqual(1234, args.clickhouse.port.?);
         try testing.expectEqualSlices(u8, "db", args.clickhouse.database.?);
         try testing.expectEqualSlices(u8, "default", args.clickhouse.user.?);
-        try testing.expectEqual(true, args.clickhouse.secure.?);
+        try testing.expect(args.clickhouse.sslmode.? == .require);
 
         try testing.expectEqual(500, args.replication.batch_size.?);
         try testing.expectEqual(360, args.replication.flush_interval_ms.?);
@@ -393,7 +405,7 @@ test "parse: no argv" {
     try testing.expectEqual(null, args.clickhouse.port);
     try testing.expectEqual(null, args.clickhouse.database);
     try testing.expectEqual(null, args.clickhouse.user);
-    try testing.expectEqual(null, args.clickhouse.secure);
+    try testing.expectEqual(null, args.clickhouse.sslmode);
 
     try testing.expectEqual(null, args.replication.batch_size);
     try testing.expectEqual(null, args.replication.flush_interval_ms);

@@ -13,10 +13,8 @@ const assert = std.debug.assert;
 const config = @import("config/root.zig");
 const Config = config.Config;
 
-const ergo = @import("ergo.zig");
-const Ergo = ergo.Ergo;
-const Stdout = @import("stdout.zig").Stdout;
-const wal_stream = @import("wal_stream.zig");
+const Ergo = @import("Ergo.zig");
+const Stdout = @import("Stdout.zig");
 
 pub fn main(init: std.process.Init) !void {
     const allocator: Allocator = init.arena.allocator();
@@ -57,6 +55,16 @@ const TestProcess = @import("testing/test_process.zig").TestProcess;
 
 test "test:main:beforeAll" {
     testing.refAllDecls(@This());
+
+    _ = @import("ssl");
+
+    _ = @import("clickhouse/root.zig");
+    _ = @import("postgres/root.zig");
+    _ = @import("ConnectionManager.zig");
+    _ = @import("Transaction.zig");
+    _ = @import("Stdout.zig");
+    _ = @import("types.zig");
+    _ = @import("WalStream.zig");
 }
 
 test "main: ensure correct shutdown" {
@@ -104,7 +112,7 @@ test "main: ensure correct shutdown" {
     defer pg_env.deinit();
     try pg_env.put("PGPASSWORD", "postgres");
 
-    const pg_assert_query = try allocator.print("SELECT * FROM pg_stat_activity WHERE datname = '{s}' AND application_name = '{s}';", .{db_name, ergo.application_name});
+    const pg_assert_query = try allocator.print("SELECT * FROM pg_stat_activity WHERE datname = '{s}' AND application_name = '{s}';", .{db_name, Ergo.application_name});
     defer allocator.free(pg_assert_query);
 
     var pg_assert_argv = [_][]const u8{ 
