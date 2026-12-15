@@ -72,7 +72,7 @@ pub const ClientInfo = struct {
         try writer.writeVarInt(0); // distributed_depth
         try writer.writeVarInt(CLIENT_VERSION_PATCH);
         try writer.writeInt(u8, 0, .little); // open_telemetry = off
-        // todo: flush? (KSWA)
+        // Don't flush, data will be written after this.
     }
 };
 
@@ -90,23 +90,23 @@ pub const ServerInfo = struct {
     } || Reader.Error || Allocator.Error;
 
     pub fn read(allocator: Allocator, reader: *Reader) Error!@This() {
-        const server_packet = try reader.readVarInt();
+        const server_packet = try reader.takeVarInt();
 
         if (server_packet != @intFromEnum(packet.ServerPacket.Hello)) {
             return Error.InvalidServerPacket;
         }
 
-        const name = try allocator.dupe(u8, try reader.readString());
+        const name = try allocator.dupe(u8, try reader.takeString());
 
-        const major_version = try reader.readVarInt();
-        const minor_version = try reader.readVarInt();
-        const revision = try reader.readVarInt();
+        const major_version = try reader.takeVarInt();
+        const minor_version = try reader.takeVarInt();
+        const revision = try reader.takeVarInt();
 
-        const tz = try allocator.dupe(u8, try reader.readString());
+        const tz = try allocator.dupe(u8, try reader.takeString());
 
-        const display = try allocator.dupe(u8, try reader.readString());
+        const display = try allocator.dupe(u8, try reader.takeString());
 
-        const version_patch = try reader.readVarInt();
+        const version_patch = try reader.takeVarInt();
 
         return .{
             .name = name,
@@ -146,19 +146,19 @@ test "sendHello: ensure correct encoding" {
 
     try ClientHello.write(&writer, username, password, database, application_name);
 
-    const packet_type = try reader.readVarInt();
+    const packet_type = try reader.takeVarInt();
     try testing.expectEqual(@intFromEnum(packet.ClientPacket.Hello), packet_type);
 
-    const name = try reader.readString();
+    const name = try reader.takeString();
     try testing.expectEqualStrings(application_name, name);
 
-    const major_version = try reader.readVarInt();
+    const major_version = try reader.takeVarInt();
     try testing.expectEqual(CLIENT_VERSION_MAJOR, major_version);
 
-    const minor_version = try reader.readVarInt();
+    const minor_version = try reader.takeVarInt();
     try testing.expectEqual(CLIENT_VERSION_MINOR, minor_version);
 
-    const protocol = try reader.readVarInt();
+    const protocol = try reader.takeVarInt();
     try testing.expectEqual(PROTOCOL_VERSION, protocol);
 
     const config_db_len = try reader.takeInt(u8, .little);
@@ -181,8 +181,85 @@ test "sendHello: ensure correct encoding" {
 }
 
 test "ClientInfo.write: ensure correct encoding" {
-    // todo: add test (KSWA)
-    try testing.expect(false);
+    const allocator = testing.allocator;
+
+    const buffer = try allocator.alloc(u8, 1024);
+    defer allocator.free(buffer);
+    
+    var fixed_writer = Io.Writer.fixed(buffer);
+    var writer = Writer.init(&fixed_writer);
+
+    var fixed_reader = Io.Reader.fixed(buffer);
+    var reader = Reader.init(&fixed_reader);
+
+    const query_id = "test_1234";
+    const username = "clickhouse";
+    const address = "127.0.0.1";
+    const timestamp: i64 = 1234;
+    const os_user = "KSWA";
+    const application_name = "ergo";
+
+    var hostname_buf: [posix.HOST_NAME_MAX]u8 = undefined;
+    const hostname = try posix.gethostname(&hostname_buf);
+
+    try ClientInfo.write(
+    &writer,
+    query_id,
+    username,
+    address,
+    timestamp,
+    os_user,
+    application_name
+    );
+    try writer.flush();
+
+    const query_kind = try reader.takeInt(u8, .little);
+    try testing.expectEqual(1, query_kind);
+
+    const initial_user = try reader.takeString();
+    try testing.expectEqualSlices(u8, username, initial_user);
+
+    const current_query_id = try reader.takeString();
+    try testing.expectEqualSlices(u8, query_id, current_query_id);
+
+    const initial_address = try reader.takeString();
+    try testing.expectEqualSlices(u8, address, initial_address);
+
+    const initial_timestamp = try reader.takeInt(i64, .little);
+    try testing.expectEqual(timestamp, initial_timestamp);
+
+    const query_interface = try reader.takeInt(u8, .little);
+    try testing.expectEqual(1, query_interface);
+
+    const current_os_user = try reader.takeString();
+    try testing.expectEqualSlices(u8, os_user, current_os_user);
+
+    const current_hostname = try reader.takeString();
+    try testing.expectEqualSlices(u8, hostname, current_hostname);
+
+    const current_application_name = try reader.takeString();
+    try testing.expectEqualSlices(u8, application_name, current_application_name);
+
+    const client_version_major = try reader.takeVarInt();
+    try testing.expectEqual(CLIENT_VERSION_MAJOR, client_version_major);
+
+    const client_version_minor = try reader.takeVarInt();
+    try testing.expectEqual(CLIENT_VERSION_MINOR, client_version_minor);
+
+    const protocol_version = try reader.takeVarInt();
+    try testing.expectEqual(PROTOCOL_VERSION, protocol_version);
+
+    const quote_key = try reader.takeString();
+    try testing.expectEqualSlices(u8, "", quote_key);
+
+    const distributed_depth = try reader.takeVarInt();
+    try testing.expectEqual(0, distributed_depth);
+
+    const client_version_patch = try reader.takeVarInt();
+    try testing.expectEqual(CLIENT_VERSION_PATCH, client_version_patch);
+
+    const open_telemetry = try reader.takeInt(u8, .little);
+    try testing.expectEqual(0, open_telemetry);
 }
 
 test "readServerHello: ensure correct decoding" {

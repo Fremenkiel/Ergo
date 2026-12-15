@@ -1,7 +1,11 @@
 const std = @import("std");
 const testing = std.testing;
 
+const packet = @import("packet.zig");
+
 pub const Client = @import("Client.zig");
+pub const ClientPacket = packet.ClientPacket;
+pub const ServerPacket = packet.ServerPacket;
 
 test "tests:beforeAll" {
     testing.refAllDecls(@This());
@@ -12,7 +16,6 @@ test "tests:beforeAll" {
     _ = @import("Sasl.zig");
     _ = @import("Stream.zig");
     _ = @import("Writer.zig");
-    _ = @import("packet.zig");
     _ = @import("protocol.zig");
     _ = @import("types.zig");
 }

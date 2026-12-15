@@ -24,7 +24,7 @@ streamer: WalStream,
 
 connection_manager: ConnectionManager,
 transaction_received_barrier: test_hooks.TransactionReceivedBarrier = .{},
-prober_future: ?Io.Future(anyerror!void) = null,
+prober_future: ?Io.Future(ConnectionManager.Error!void) = null,
 
 sigcall_future: ?Io.Future(void) = null,
 
@@ -89,7 +89,7 @@ pub fn init(allocator: Allocator, io: Io, config: *Config, os_user: []const u8) 
     &ergo.connection_manager,
     config.replication.flush_interval_ms.?,
     barrier_ptr,
-);
+    );
     errdefer ergo.streamer.deinit();
 
     var mask = posix.sigemptyset();

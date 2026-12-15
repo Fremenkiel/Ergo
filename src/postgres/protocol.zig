@@ -198,7 +198,7 @@ pub const PasswordMessage = struct {
     }
 };
 
-const CopyDone = struct {
+pub const CopyDone = struct {
     pub const Error = Writer.Error;
 
     pub fn write(writer: *Writer) Error!void {
@@ -268,7 +268,7 @@ pub const StandbyStatusUpdate = struct {
         try writer.writeInt(u64, last_lsn, .big); // applied
 
         // Echo the server's timestamp to avoid needing OS clock functions
-        try writer.writeInt(u64, server_timestamp, .big);
+        try writer.writeInt(i64, server_timestamp, .big);
         try writer.writeByte(0); // reply requested
         
         try writer.flush();
@@ -420,7 +420,6 @@ test "StartupMessage: write" {
     defer allocator.free(buffer);
 
     var writer = Writer.fixed(buffer);
-    var reader = Reader.fixed(buffer);
 
     try StartupMessage.write(
     &writer, 
@@ -429,6 +428,8 @@ test "StartupMessage: write" {
     "Ergo test", 
     null
     );
+
+    var reader = Reader.fixed(writer.buffered());
 
     const startup_protocol_length = try reader.takeInt(u32, .big);
     const startup_protocol_version = try reader.takeInt(u32, .big);
@@ -462,9 +463,10 @@ test "SASLResponse: write" {
     defer allocator.free(buffer);
 
     var writer = Writer.fixed(buffer);
-    var reader = Reader.fixed(buffer);
 
     try SASLResponse.write(&writer, "the response");
+
+    var reader = Reader.fixed(writer.buffered());
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);
@@ -483,9 +485,10 @@ test "SASLInitialResponse: write" {
     defer allocator.free(buffer);
 
     var writer = Writer.fixed(buffer);
-    var reader = Reader.fixed(buffer);
 
     try SASLInitialResponse.write(&writer, "a sasl response", "SCRAM-SHA-256");
+
+    var reader = Reader.fixed(writer.buffered());
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);
@@ -510,9 +513,10 @@ test "Query: write" {
     defer allocator.free(buffer);
 
     var writer = Writer.fixed(buffer);
-    var reader = Reader.fixed(buffer);
 
     try Query.write(&writer, "select 1");
+
+    var reader = Reader.fixed(writer.buffered());
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);
@@ -531,9 +535,10 @@ test "PasswordMessage: write" {
     defer allocator.free(buffer);
 
     var writer = Writer.fixed(buffer);
-    var reader = Reader.fixed(buffer);
 
     try PasswordMessage.write(&writer, "gh@nim@");
+
+    var reader = Reader.fixed(writer.buffered());
 
     const message_type = try reader.takeByte();
     const payload_len = try reader.takeInt(u32, .big);

@@ -94,7 +94,7 @@ pub fn endStreaming(w: *WalStream) EndStreamingError!void {
 
 pub const StreamError = error{
 FailedWhileShutdown,
-} || ConnectionManager.Error || postgres.Client.ReconnectError || Allocator.Error;
+} || ConnectionManager.Error || postgres.Client.ReconnectError || Allocator.Error || FlushError || test_hooks.TransactionReceivedBarrier.Error;
 
 pub fn stream(w: *WalStream, shutdown_event: *Io.Event) StreamError!void {
     while (true) {
@@ -144,7 +144,7 @@ pub fn stream(w: *WalStream, shutdown_event: *Io.Event) StreamError!void {
         }
 
         switch (w.postgres_client.server_status) {
-            postgres.packet.ServerPacket.XLogData => {
+            postgres.ServerPacket.XLogData => {
                 if (w.status != .CopyData) w.status = .CopyData;
 
                 if (response) |*tx| {
@@ -184,10 +184,10 @@ pub fn stream(w: *WalStream, shutdown_event: *Io.Event) StreamError!void {
                 // }
 
             },
-            postgres.packet.ServerPacket.Keepalive => {},
-            postgres.packet.ServerPacket.CopyDone => {},
-            postgres.packet.ServerPacket.CommandComplete => {},
-            postgres.packet.ServerPacket.ReadyForQuery => {
+            postgres.ServerPacket.Keepalive => {},
+            postgres.ServerPacket.CopyDone => {},
+            postgres.ServerPacket.CommandComplete => {},
+            postgres.ServerPacket.ReadyForQuery => {
                 w.status = .Idle;
             },
         }

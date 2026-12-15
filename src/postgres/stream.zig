@@ -371,7 +371,7 @@ test "stream: connect to localhost" {
     5432,
     .off,
     .{});
-    defer stream.deinit(allocator);
+    defer stream.deinit();
 
     var stream_writer = stream.writer(buffer);
 
@@ -415,7 +415,7 @@ test "stream: connect to socket" {
     null,
     .off,
     .{});
-    defer stream.deinit(allocator);
+    defer stream.deinit();
 
     var stream_writer = stream.writer(buffer);
 
@@ -456,7 +456,6 @@ test "cancel stream while read" {
     null,
     .off,
     .{});
-    defer allocator.free(stream.buffer);
 
     const socket_handle = stream.stream.socket.handle;
     defer Io.Threaded.closeFd(socket_handle);
@@ -471,5 +470,5 @@ test "cancel stream while read" {
 
     var buf: [256]u8 = undefined;
 
-    try testing.expectError(error.Timeout, stream.readWithTimeout(&buf, 250));
+    try testing.expectError(ReadWithTimeoutError.ConnectionTimedOut, stream.readWithTimeout(&buf));
 }

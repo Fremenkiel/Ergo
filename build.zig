@@ -59,6 +59,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "openssl", .module = trans_libopenssl.mod },
         },
     });
+    const ssl_tests = b.addTest(.{
+        .root_module = ssl_module,
+        .filters = if (test_filter) |filter| &.{filter} else &.{}
+    });
+    const run_ssl_tests = b.addRunArtifact(ssl_tests);
 
     const phantom = b.dependency("zpg_phantom", .{
         .target = target,
@@ -102,6 +107,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
 
     test_step.dependOn(b.getInstallStep());
+    test_step.dependOn(&run_ssl_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
     // Test conn

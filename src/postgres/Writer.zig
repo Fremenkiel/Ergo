@@ -19,7 +19,7 @@ pub const Writer = @This();
 
 inner: *Io.Writer,
 
-pub fn init(inner: *Io.Writer) Writer() {
+pub fn init(inner: *Io.Writer) Writer {
     return .{
         .inner = inner
     };

@@ -139,21 +139,17 @@ pub fn serialize(b: *BulkInsert) SerializeError![]u8 {
                     try writer.writeString(key_ptr.*);
                 }
                 try writer.writeInt(u64, b.current_row, .little);
-                try writer.writeAll(col.data);
             },
             .Array => {
-                try writer.writeAll(col.array_offset);
-                try writer.writeAll(col.data);
+                try writer.writeAll(col.array_offset.items);
             },
             .Map => {
-                try writer.writeAll(col.array_offset);
-                try writer.writeAll(col.map_keys);
-                try writer.writeAll(col.data);
+                try writer.writeAll(col.array_offset.items);
+                try writer.writeAll(col.map_keys.items);
             },
-            else => {
-                try writer.writeAll(col.data);
-            }
+            else => {}
         }
+        try writer.writeAll(col.data.items);
     }
 
     var final_arr = aw.toArrayList();

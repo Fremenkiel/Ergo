@@ -21,10 +21,10 @@ pub fn init(inner: *Io.Reader) Reader {
     };
 }
 
-pub fn readString(self: *Reader) Error![]const u8 {
+pub fn takeString(self: *Reader) Error![]const u8 {
     const len = std.math.cast(
         usize,
-        try self.readVarInt(),
+        try self.takeVarInt(),
     ) orelse return error.Overflow;
 
     if (len > self.inner.buffer.len)
@@ -33,7 +33,7 @@ pub fn readString(self: *Reader) Error![]const u8 {
     return self.inner.take(len);
 }
 
-pub fn readVarInt(self: *Reader) Error!u64 {
+pub fn takeVarInt(self: *Reader) Error!u64 {
     return self.inner.takeLeb128(u64);
 }
 
@@ -52,18 +52,8 @@ pub fn takeInt(
 pub fn take(self: *Reader, n: usize) Error![]u8 {
     return self.inner.take(n);
 }
-fn readStream(r: *Reader, buf: []u8) Error!usize {
-    return r.stream.read(buf);
-}
 
-fn readFixed(r: *Reader, buf: []u8) Error!usize {
-    var reader = Io.Reader.fixed(r.buf);
-
-    var vecs: [1][]u8 = .{buf};
-    return reader.readVec(&vecs);
-}
-
-test "readVarInt: ensure correct decoding" {
+test "takeVarInt: ensure correct decoding" {
     const allocator = std.testing.allocator;
 
     const read_buffer = try allocator.alloc(u8, 512);
@@ -78,7 +68,7 @@ test "readVarInt: ensure correct decoding" {
 
     _ = try std.fmt.hexToBytes(read_buffer, zero_hex);
 
-    const read_zero = try reader.readVarInt();
+    const read_zero = try reader.takeVarInt();
     try std.testing.expectEqual(zero, read_zero);
     fixed_reader.seek = 0;
 
@@ -88,7 +78,7 @@ test "readVarInt: ensure correct decoding" {
 
     _ = try std.fmt.hexToBytes(read_buffer, one_hex);
 
-    const read_one = try reader.readVarInt();
+    const read_one = try reader.takeVarInt();
     try std.testing.expectEqual(one, read_one);
     fixed_reader.seek = 0;
 
@@ -98,7 +88,7 @@ test "readVarInt: ensure correct decoding" {
 
     _ = try std.fmt.hexToBytes(read_buffer, unsigned8_hex);
 
-    const read_unsigned8 = try reader.readVarInt();
+    const read_unsigned8 = try reader.takeVarInt();
     try std.testing.expectEqual(unsigned8, read_unsigned8);
     fixed_reader.seek = 0;
 
@@ -108,7 +98,7 @@ test "readVarInt: ensure correct decoding" {
 
     _ = try std.fmt.hexToBytes(read_buffer, unsigned16_hex);
 
-    const read_unsigned16 = try reader.readVarInt();
+    const read_unsigned16 = try reader.takeVarInt();
     try std.testing.expectEqual(unsigned16, read_unsigned16);
     fixed_reader.seek = 0;
 
@@ -118,7 +108,7 @@ test "readVarInt: ensure correct decoding" {
 
     _ = try std.fmt.hexToBytes(read_buffer, unsigned32_hex);
 
-    const read_unsigned32 = try reader.readVarInt();
+    const read_unsigned32 = try reader.takeVarInt();
     try std.testing.expectEqual(unsigned32, read_unsigned32);
     fixed_reader.seek = 0;
 
@@ -128,12 +118,12 @@ test "readVarInt: ensure correct decoding" {
 
     _ = try std.fmt.hexToBytes(read_buffer, unsigned64_hex);
 
-    const read_unsigned64 = try reader.readVarInt();
+    const read_unsigned64 = try reader.takeVarInt();
     try std.testing.expectEqual(unsigned64, read_unsigned64);
     fixed_reader.seek = 0;
 }
 
-test "readString: ensure correct decoding" {
+test "takeString: ensure correct decoding" {
     const allocator = std.testing.allocator;
 
     const buffer = try allocator.alloc(u8, 512);
@@ -151,7 +141,7 @@ test "readString: ensure correct decoding" {
     try writer.writeVarInt(empty_str.len);
     try writer.writeAll(empty_str);
 
-    const read_empty_str = try reader.readString();
+    const read_empty_str = try reader.takeString();
     try std.testing.expectEqualStrings(empty_str, read_empty_str);
     fixed_writer.end = 0;
     fixed_reader.seek = 0;
@@ -162,7 +152,7 @@ test "readString: ensure correct decoding" {
     try writer.writeVarInt(normal_str.len);
     try writer.writeAll(normal_str);
 
-    const read_normal_str = try reader.readString();
+    const read_normal_str = try reader.takeString();
     try std.testing.expectEqualStrings(normal_str, read_normal_str);
     fixed_writer.end = 0;
     fixed_reader.seek = 0;

@@ -146,7 +146,7 @@ pub const StartFlowError = protocol.StartReplication.Error || EnsureStreamError;
 pub fn startFlow(c: *Client) StartFlowError!void {
     try c.ensureStream();
 
-    try protocol.StartReplication.write(&c.writer, c.slot, c.publication);
+    try protocol.StartReplication.write(c.writer.inner, c.slot, c.publication);
 }
 
 pub const EndFlowError = protocol.EndReplication.Error || EnsureStreamError;
@@ -154,7 +154,7 @@ pub const EndFlowError = protocol.EndReplication.Error || EnsureStreamError;
 pub fn endFlow(c: *Client) EndFlowError!void {
     try c.ensureStream();
 
-    try protocol.EndReplication.write(&c.writer, c.slot);
+    try protocol.EndReplication.write(c.writer.inner, c.slot);
 }
 
 pub const ReadWALError = error{
@@ -232,13 +232,13 @@ pub fn readWAL(c: *Client) !?Transaction {
                                 if (lsn > c.last_lsn) {
                                     c.last_lsn = lsn;
 
-                                    try protocol.StandbyStatusUpdate.write(&c.writer, lsn, server_timestamp);
+                                    try protocol.StandbyStatusUpdate.write(c.writer.inner, lsn, server_timestamp);
 
                                     return transaction.?;
                                 }
                             } else {
                                 if (start_lsn > c.last_lsn) {
-                                    try protocol.StandbyStatusUpdate.write(&c.writer, start_lsn, server_timestamp);
+                                    try protocol.StandbyStatusUpdate.write(c.writer.inner, start_lsn, server_timestamp);
 
                                     c.last_lsn = start_lsn;
                                 }
@@ -262,7 +262,7 @@ pub fn readWAL(c: *Client) !?Transaction {
                         }
 
                         if (reply_requested == 1) {
-                            try c.conn.sendStandbyStatusUpdate(c.last_lsn, c.last_timestamp);
+                            try protocol.StandbyStatusUpdate.write(c.writer.inner, c.last_lsn, c.last_timestamp);
                         }
                     },
                     else => {}
@@ -277,7 +277,7 @@ pub fn readWAL(c: *Client) !?Transaction {
                 return ReadWALError.PostgresReplicationError;
             },
             'c' => {
-                assert(msg.len == 4);
+                assert(msg.data.len == 4);
 
                 c.server_status = .CopyDone;
 
@@ -313,10 +313,10 @@ pub fn readWAL(c: *Client) !?Transaction {
     }
 }
 
-pub const SendCopyDoneError = protocol.CopyDone.WriteError;
+pub const SendCopyDoneError = protocol.CopyDone.Error;
 
 pub fn sendCopyDone(c: *Client) SendCopyDoneError!void {
-    try protocol.CopyDone.write(&c.stream);
+    try protocol.CopyDone.write(c.writer.inner);
 }
 
 pub const ReconnectError = ConnectError;
@@ -335,17 +335,24 @@ pub fn disconnect(c: *Client) void {
 pub const ConnectError = Stream.InitError || AuthError;
 
 pub fn connect(c: *Client) ConnectError!void {
-    c.stream = try Stream.init(c.allocator, c.io, .{
-        .host = c.host,
-        .port = c.port,
-        .tls = c.sslmode,
-    });
-    errdefer c.stream.?.deinit(c.allocator);
+    c.stream = try Stream.init(
+    c.allocator, 
+    c.io,
+    c.host,
+    c.port,
+    c.sslmode,
+    .{});
+    errdefer c.stream.?.deinit();
 
     var stream_reader = c.stream.?.reader(&c.read_buffer);
     var stream_writer = c.stream.?.writer(&c.write_buffer);
 
-    c.reader = .init(&stream_reader.interface);
+    c.reader = .init(
+    c.allocator,
+    &stream_reader.interface,
+    .{}
+    );
+
     c.writer = .init(&stream_writer.interface);
 
     try c.auth();
@@ -363,14 +370,15 @@ pub fn auth(c: *Client) AuthError!void {
     if (c.stream == null) return AuthError.SteamNotInitialized;
 
     // write our startup message
-    try protocol.StartupMessage.write(c.allocator, &c.stream.?, .{
-        .username = c.username,
-        .database = c.database,
-        .application_name = c.application_name,
-        .startup_parameters = c.startup_parameters
-    });
+    try protocol.StartupMessage.write(
+    c.writer.inner,
+    c.username,
+    c.database,
+    c.application_name,
+    c.opts.startup_parameters
+    );
 
-    const init_msg = try c.reader.next();
+    const init_msg = try c.reader.read();
     switch (init_msg.type) {
         'R' => {},
         'E' => {
@@ -386,7 +394,7 @@ pub fn auth(c: *Client) AuthError!void {
         .password => try c.passwordAuth(c.password),
     }
 
-    const final_msg = try c.reader.next();
+    const final_msg = try c.reader.read();
     switch (final_msg.type) {
         'R' => {},
         'E' => {
@@ -428,10 +436,10 @@ fn saslAuth(c: *Client, request: protocol.AuthenticationRequest.SASL) SaslAuthEr
     defer sasl.deinit();
 
     // send the client initial response
-    try protocol.SASLInitialResponse.write(&c.writer, sasl.client_first_message, "SCRAM-SHA-256");
+    try protocol.SASLInitialResponse.write(c.writer.inner, sasl.client_first_message, "SCRAM-SHA-256");
 
     // read the server continue response
-    const init_msg = try c.reader.next();
+    const init_msg = try c.reader.read();
     switch (init_msg.type) {
         'R' => {},
         'E' => {
@@ -445,10 +453,10 @@ fn saslAuth(c: *Client, request: protocol.AuthenticationRequest.SASL) SaslAuthEr
     // send the client final response
     const client_final_message = try sasl.clientFinalMessage(c.password orelse "");
     defer c.allocator.free(client_final_message);
-    try protocol.SASLResponse.write(&c.writer, client_final_message);
+    try protocol.SASLResponse.write(c.writer.inner, client_final_message);
 
     // read the server final response
-    const msg = try c.reader.next();
+    const msg = try c.reader.read();
     switch (msg.type) {
         'R' => {},
         'E' => {
@@ -456,7 +464,7 @@ fn saslAuth(c: *Client, request: protocol.AuthenticationRequest.SASL) SaslAuthEr
         },
         else => return SaslAuthError.InvalidSASLFlow,
     }
-    const final_data = protocol.AuthenticationSASLFinal.parse(msg.data);
+    const final_data = try protocol.AuthenticationSASLFinal.parse(msg.data);
     try sasl.verifyServerFinal(final_data);
 }
 
@@ -484,7 +492,7 @@ fn md5PasswordAuth(c: *Client, salt: []const u8) Md5PasswordAuthError!void {
 const PasswordAuthError = protocol.PasswordMessage.Error;
 
 fn passwordAuth(c: *Client, password: ?[]const u8) PasswordAuthError!void {
-    try protocol.PasswordMessage.write(&c.writer, password orelse "");
+    try protocol.PasswordMessage.write(c.writer.inner, password orelse "");
 }
 
 pub const ReadError = EnsureStreamError || Reader.Error;

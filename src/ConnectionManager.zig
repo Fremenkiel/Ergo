@@ -28,7 +28,7 @@ state: ConnectionStates,
 
 pub const Error = Io.Cancelable;
 
-pub fn init(allocator: mem.Allocator, io: Io, postgres_config: postgres.Client.Config) ConnectionManager {
+pub fn init(allocator: mem.Allocator, io: Io, postgres_config: config.Config.PostgresConfig) ConnectionManager {
     return .{
         .allocator = allocator,
         .io = io,
@@ -39,8 +39,6 @@ pub fn init(allocator: mem.Allocator, io: Io, postgres_config: postgres.Client.C
         .state = .probing,
     };
 }
-
-
 
 fn sleep(c: *ConnectionManager, backoff_ms: u64, max_backoff_ms: u64) Error!u64 {
     try Io.sleep(c.io, Io.Duration{ .nanoseconds = backoff_ms * std.time.ns_per_ms }, .real);

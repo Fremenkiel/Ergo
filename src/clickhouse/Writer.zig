@@ -146,7 +146,7 @@ test "writeString: ensure correct decoding" {
 
     try writer.writeString(empty_str);
 
-    const empty_len = try reader.readVarInt();
+    const empty_len = try reader.takeVarInt();
     const empty_written_data = try reader.take(empty_len);
     try std.testing.expectEqualStrings(empty_str, empty_written_data);
     fixed_writer.end = 0;
@@ -157,7 +157,7 @@ test "writeString: ensure correct decoding" {
 
     try writer.writeString(normal_str);
 
-    const normal_len = try reader.readVarInt();
+    const normal_len = try reader.takeVarInt();
     const normal_written_data = try reader.take(normal_len);
     try std.testing.expectEqualStrings(normal_str, normal_written_data);
     fixed_writer.end = 0;
