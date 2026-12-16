@@ -22,7 +22,9 @@ pub const Config = struct {
     keepalive_count: ?u32 = 3,
 };
 
+allocator: Allocator,
 io: Io,
+
 stream: net.Stream,
 ssl_ctx: ?SSL,
 
@@ -30,7 +32,9 @@ pub const InitError = error{
 SSLNotSupportedByServer,
 } || AttemptConnectionError || SetKeepaliveError || WriteAllError || ReadError || SSL.InitError;
 
-pub fn init(allocator: Allocator, io: Io, host: []const u8, port: u16, tls: TLS, config: Config) InitError!Stream {
+pub fn init(allocator: Allocator, io: Io, host: []const u8, port: u16, tls: TLS, config: Config) InitError!*Stream {
+    const stream = try allocator.create(Stream);
+
     const io_stream = try attemptConnection(io, host, port);
     errdefer io_stream.close(io);
 
@@ -44,10 +48,11 @@ pub fn init(allocator: Allocator, io: Io, host: []const u8, port: u16, tls: TLS,
         });
     }
 
-    var stream: Stream = .{
+    stream.* = .{
+        .allocator = allocator,
+        .io = io,
         .ssl_ctx = null,
         .stream = io_stream,
-        .io = io,
     };
 
     if (is_unix == false and tls != .off)  {
@@ -76,6 +81,8 @@ pub fn deinit(self: *Stream) void {
         s.deinit();
     }
     self.stream.close(self.io);
+
+    self.allocator.destroy(self);
 }
 
 pub const WriteAllError = SSL.WriteError || Io.Writer.Error;
@@ -171,6 +178,10 @@ fn setKeepalive(handle: posix.socket_t, opts: Config) SetKeepaliveError!void {
             posix.setsockopt(handle, level, TCP.KEEPCNT, std.mem.asBytes(&v)) catch {};
         }
     }
+}
+
+pub fn localAddress(self: *const Stream) net.IpAddress {
+    return self.stream.socket.address;
 }
 
 pub fn reader(self: *Stream, buf: []u8) Reader {

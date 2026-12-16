@@ -1,9 +1,14 @@
 const std = @import("std");
+const mem = std.mem;
 
+const Allocator = mem.Allocator;
 const Io = std.Io;
-const testing = std.testing;
 
 pub const Error = @This();
+
+allocator: Allocator,
+
+data: []const u8,
 
 code: []const u8,
 message: []const u8,
@@ -25,25 +30,28 @@ severity2: ?[]const u8 = null,
 table: ?[]const u8 = null,
 where: ?[]const u8 = null,
 
-pub fn init(data: []const u8) Error {
+pub fn init(allocator: Allocator, data: []const u8) Allocator.Error!Error {
+    const owned = try allocator.dupe(u8, data);
+
     var err = Error{
+        .allocator = allocator,
+        .data = owned,
         .code = "",
         .message = "",
         .severity = "",
     };
 
     var pos: usize = 0;
-    while (pos < data.len) {
-        const value_end = std.mem.indexOfScalarPos(u8, data, pos + 1, 0) orelse {
-            // TODO: should not happen
-            break;
+    while (pos < owned.len) {
+        const value_end = std.mem.indexOfScalarPos(u8, owned, pos + 1, 0) orelse {
+            @panic("Invalid error");
         };
 
-        const value = data[pos + 1 .. value_end];
+        const value = owned[pos + 1 .. value_end];
 
-        std.log.debug("marker: {x}, val: {s}", .{ data[pos], value});
+        std.log.debug("marker: {x}, val: {s}", .{ owned[pos], value});
 
-        switch (data[pos]) {
+        switch (owned[pos]) {
             'S' => err.severity = value,
             'V' => err.severity2 = value,
             'C' => err.code = value,
@@ -70,9 +78,15 @@ pub fn init(data: []const u8) Error {
     return err;
 }
 
+pub fn deinit(e: *Error) void {
+    e.allocator.free(e.data);
+}
+
 pub fn isUnique(self: *@This()) bool {
     return std.mem.eql(u8, self.code, "23505");
 }
+
+const testing = std.testing;
 
 test "Error: parse" {
     const allocator = testing.allocator;
@@ -95,7 +109,9 @@ test "Error: parse" {
         try writer.writeAll("FATAL");
         try writer.writeByte(0);
 
-        const err = Error.init(buffer[0 .. writer.end]);
+        var err = try Error.init(allocator, buffer[0 .. writer.end]);
+        defer err.deinit();
+
         try testing.expectEqualStrings("10391A", err.code);
         try testing.expectEqualStrings("The Message", err.message);
         try testing.expectEqualStrings("FATAL", err.severity);
@@ -113,7 +129,9 @@ test "Error: parse" {
             try writer.writeByte(0);
         }
 
-        const err = Error.init(buffer[0 .. writer.end]);
+        var err = try Error.init(allocator, buffer[0 .. writer.end]);
+        defer err.deinit();
+
         try testing.expectEqualStrings("C-value", err.code);
         try testing.expectEqualStrings("M-value", err.message);
         try testing.expectEqualStrings("S-value", err.severity);

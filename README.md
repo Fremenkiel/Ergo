@@ -66,3 +66,12 @@ Defaults: port 5432, data directory ~/.local/share/ergo/postgres18. Override wit
 ```bash
 PGPORT=5433 ./tools/init-local-postgres.sh /path/to/data
 ```
+
+## Monitor
+
+Watch Clickhouse
+
+```zsh
+docker exec ch tail -n 0 -f /var/log/clickhouse-server/clickhouse-server.log \
+     | grep -E 'TCPHandler|ergo_bulk_|INSERT INTO|Exception|Error'
+```

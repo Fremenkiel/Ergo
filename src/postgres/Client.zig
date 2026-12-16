@@ -67,15 +67,15 @@ server_status: packet.ServerPacket,
 
 parser: Parser,
 
-err: ?Error,
+err: ?Error = null,
 
-// The underlying data for err
-err_data: ?[]const u8,
-
-stream: ?Stream,
+stream: ?*Stream = null,
 
 read_buffer: [8192]u8 = undefined,
 write_buffer: [8192]u8 = undefined,
+
+stream_reader: Stream.Reader = undefined,
+stream_writer: Stream.Writer = undefined,
 
 reader: Reader = undefined,
 writer: Writer = undefined,
@@ -118,9 +118,6 @@ pub fn init(
         .opts = opts,
         .server_status = .ReadyForQuery,
         .parser = .init(allocator),
-        .err = null,
-        .stream = null,
-        .err_data = null,
         .state = .init,
     };
 
@@ -131,10 +128,6 @@ pub fn init(
 
 pub fn deinit(c: *Client) void {
     c.disconnect();
-
-    if (c.err_data) |err_data| {
-        c.allocator.free(err_data);
-    }
 
     c.parser.deinit();
 
@@ -161,7 +154,7 @@ pub const ReadWALError = error{
 PostgresReplicationError,
 TransactionErrorState,
 TransactionStateUnknown,
-} || Reader.Error || Parser.Error || Allocator.Error || Stream.WriteAllError || EnsureStreamError;
+} || Reader.Error || Parser.Error || Allocator.Error || Stream.WriteAllError || EnsureStreamError || SetErrError;
 
 pub fn readWAL(c: *Client) !?Transaction {
     try c.ensureStream();
@@ -269,12 +262,7 @@ pub fn readWAL(c: *Client) !?Transaction {
                 }
             },
             'E' => {
-                const pg_err = Error.init(msg.data);
-
-                std.log.debug("{s}", .{ pg_err.code});
-                std.log.err("Error from server! Code: {s}, Message: {s}\n", .{pg_err.code, pg_err.message});
-
-                return ReadWALError.PostgresReplicationError;
+                return c.setErr(msg.data);
             },
             'c' => {
                 assert(msg.data.len == 4);
@@ -319,19 +307,6 @@ pub fn sendCopyDone(c: *Client) SendCopyDoneError!void {
     try protocol.CopyDone.write(c.writer.inner);
 }
 
-pub const ReconnectError = ConnectError;
-
-pub fn reconnect(c: *Client) ReconnectError!void {
-    c.disconnect();
-    try c.connect();
-}
-
-pub fn disconnect(c: *Client) void {
-    if (c.stream) |*s| {
-        s.sendTerminate(c.io);
-    }
-}
-
 pub const ConnectError = Stream.InitError || AuthError;
 
 pub fn connect(c: *Client) ConnectError!void {
@@ -344,16 +319,16 @@ pub fn connect(c: *Client) ConnectError!void {
     .{});
     errdefer c.stream.?.deinit();
 
-    var stream_reader = c.stream.?.reader(&c.read_buffer);
-    var stream_writer = c.stream.?.writer(&c.write_buffer);
+    c.stream_reader = c.stream.?.reader(&c.read_buffer);
+    c.stream_writer = c.stream.?.writer(&c.write_buffer);
 
     c.reader = .init(
     c.allocator,
-    &stream_reader.interface,
+    &c.stream_reader.interface,
     .{}
     );
 
-    c.writer = .init(&stream_writer.interface);
+    c.writer = .init(&c.stream_writer.interface);
 
     try c.auth();
 
@@ -528,7 +503,33 @@ pub const EnsureStreamError = ConnectError;
 
 fn ensureStream(c: *Client) EnsureStreamError!void {
     if (c.stream == null) {
-        try c.connect();
+        try c.reconnect();
+    }
+}
+
+pub const ReconnectError = ConnectError;
+
+pub fn reconnect(c: *Client) ReconnectError!void {
+    c.disconnect();
+    try c.connect();
+}
+
+pub fn disconnect(c: *Client) void {
+    if (c.stream) |stream| {
+        stream.sendTerminate(c.io);
+        c.reader.deinit();
+    }
+
+    c.stream = null;
+
+    c.stream_reader = undefined;
+    c.stream_writer = undefined;
+
+    c.reader = undefined;
+    c.writer = undefined;
+
+    if (c.err) |*err| {
+        err.deinit();
     }
 }
 
@@ -538,13 +539,14 @@ PG
 
 fn setErr(c: *Client, data: []const u8) SetErrError {
     // That means clearing out any previous duped error data we had
-    if (c.err_data) |err_data| {
-        c.allocator.free(err_data);
+    if (c.err) |*err| {
+        err.deinit();
     }
 
-    const owned = try c.allocator.dupe(u8, data);
-    c.err_data = owned;
-    c.err = Error.init(owned);
+    c.err = try Error.init(c.allocator, data);
+
+    std.log.err("Error from server! Code: {s}, Message: {s}\n", .{c.err.?.code, c.err.?.message});
+
     return SetErrError.PG;
 }
 

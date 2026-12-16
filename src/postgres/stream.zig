@@ -31,6 +31,7 @@ pub const Config = struct {
     keepalive_count: ?u32 = 3,
 };
 
+allocator: Allocator,
 io: Io,
 
 timeout_ms: i32,
@@ -41,9 +42,11 @@ ssl_ctx: ?SSL,
 
 pub const InitError = error{
 SSLNotSupportedByServer
-} || AttemptConnectionError || KeepaliveError || WriteAllError || ReadError || SSL.InitError;
+} || AttemptConnectionError || KeepaliveError || WriteAllError || ReadError || SSL.InitError || Allocator.Error;
 
-pub fn init(allocator: Allocator, io: Io, host: []const u8, port: ?u16, tls: TLS, config: Config) InitError!Stream {
+pub fn init(allocator: Allocator, io: Io, host: []const u8, port: ?u16, tls: TLS, config: Config) InitError!*Stream {
+    const stream = try allocator.create(Stream);
+
     const io_stream = try attemptConnection(io, host, port);
     errdefer io_stream.close(io);
 
@@ -57,7 +60,8 @@ pub fn init(allocator: Allocator, io: Io, host: []const u8, port: ?u16, tls: TLS
         });
     }
 
-    var stream: Stream = .{
+    stream.* = .{
+        .allocator = allocator,
         .io = io,
         .ssl_ctx = null,
         .stream = io_stream,
@@ -91,6 +95,8 @@ pub fn deinit(s: *Stream) void {
         ssl_ctx.deinit();
     }
     s.stream.close(s.io);
+
+    s.allocator.destroy(s);
 }
 
 const ShutdownHow = enum { recv, send, both };
@@ -278,14 +284,14 @@ pub const Reader = struct {
         );
 
         const n = self.stream.readWithTimeout(dest) catch |err| switch (err) {
-            ReadWithTimeoutError.EndOfStream => return error.EndOfStream,
+            ReadWithTimeoutError.EndOfStream => return Io.Reader.StreamError.EndOfStream,
             else => {
                 self.err = err;
-                return error.ReadFailed;
+                return Io.Reader.StreamError.ReadFailed;
             },
         };
 
-        if (n == 0) return error.EndOfStream;
+        if (n == 0) return Io.Reader.StreamError.EndOfStream;
 
         w.advance(n);
 
@@ -456,6 +462,7 @@ test "cancel stream while read" {
     null,
     .off,
     .{});
+    defer allocator.destroy(stream);
 
     const socket_handle = stream.stream.socket.handle;
     defer Io.Threaded.closeFd(socket_handle);

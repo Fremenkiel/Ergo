@@ -26,6 +26,8 @@ const Stream = @import("Stream.zig");
 const Value = BulkInsert.Value;
 const Writer = @import("Writer.zig");
 
+const START_INSERT_SQL = "INSERT INTO entries FORMAT Native";
+
 pub const Client = @This();
 
 allocator: mem.Allocator,
@@ -41,17 +43,21 @@ application_name: []const u8,
 os_user: []const u8,
 opts: Opts,
 
-stream: ?Stream,
+stream: ?*Stream = null,
 
 read_buffer: [8192]u8 = undefined,
 write_buffer: [8192]u8 = undefined,
+
+stream_reader: Stream.Reader = undefined,
+stream_writer: Stream.Writer = undefined,
 
 reader: Reader = undefined,
 writer: Writer = undefined,
 
 bulk_insert: BulkInsert,
-server_info: ?protocol.ServerInfo,
-last_error: ?*Error,
+server_info: ?protocol.ServerInfo = null,
+
+err: ?*Error = null,
 
 pub const Opts = struct {
     keepalive: bool = true,
@@ -89,10 +95,7 @@ pub fn init(
         .tls = tls,
         .os_user = os_user,
         .opts = opts,
-        .stream = null,
         .bulk_insert = .init(allocator),
-        .server_info = null,
-        .last_error = null,
     };
     errdefer allocator.destroy(client);
 
@@ -118,27 +121,14 @@ pub fn fixed(buf: []u8) Client {
         .tls = undefined,
         .os_user = undefined,
         .opts = undefined,
-        .stream = undefined,
         .reader = .init(&fixed_reader),
         .writer = .init(&fixed_writer),
         .bulk_insert = undefined,
-        .server_info = undefined,
-        .last_error = undefined,
     };
 }
 
 pub fn deinit(c: *Client) void {
-    if (c.server_info) |*info| {
-        info.deinit(c.allocator);
-    }
-
-    if (c.last_error) |err| {
-        err.deinit();
-    }
-
-    if (c.stream) |*stream| {
-        stream.deinit();
-    }
+    c.disconnect();
 
     c.bulk_insert.deinit();
 
@@ -156,33 +146,53 @@ pub fn connect(c: *Client) ConnectError!void {
     });
     errdefer c.stream.?.deinit();
 
-    var stream_reader = c.stream.?.reader(&c.read_buffer);
-    var stream_writer = c.stream.?.writer(&c.write_buffer);
+    c.stream_reader = c.stream.?.reader(&c.read_buffer);
+    c.stream_writer = c.stream.?.writer(&c.write_buffer);
 
-    c.reader = .init(&stream_reader.interface);
-    c.writer = .init(&stream_writer.interface);
+    c.reader = .init(&c.stream_reader.interface);
+    c.writer = .init(&c.stream_writer.interface);
 
     try protocol.ClientHello.write(&c.writer, c.username, c.password, c.database, c.application_name);
     c.server_info = try protocol.ServerInfo.read(c.allocator, &c.reader);
 }
 
-pub fn disconnect(c: *Client) void {
-    if (c.stream) |*stream| {
-        stream.deinit();
-    }
-
-    c.stream = null;
-
-    c.reader = undefined;
-    c.writer = undefined;
-}
 
 pub const EnsureStreamError = ConnectError;
 
 fn ensureStream(c: *Client) EnsureStreamError!void {
     if (c.stream == null) {
+        c.disconnect();
         try c.connect();
     }
+}
+
+pub const ReconnectError = ConnectError;
+
+pub fn reconnect(c: *Client) ReconnectError!void {
+    c.disconnect();
+    try c.connect();
+}
+
+pub fn disconnect(c: *Client) void {
+    if (c.server_info) |*info| {
+        info.deinit(c.allocator);
+    }
+
+    if (c.err) |err| {
+        err.deinit();
+    }
+
+    if (c.stream) |stream| {
+        stream.deinit();
+    }
+
+    c.stream = null;
+
+    c.stream_reader = undefined;
+    c.stream_writer = undefined;
+
+    c.reader = undefined;
+    c.writer = undefined;
 }
 
 pub const TakeBlockError = Reader.Error || EnsureStreamError;
@@ -218,13 +228,12 @@ pub fn takeBlock(c: *Client) TakeBlockError!void {
 
 pub const StartInsertError = error{
 QueryFailed
-} || Allocator.Error || Reader.Error || Writer.Error || Error.InitWithStackError || EnsureStreamError;
+} || Allocator.Error || Reader.Error || Writer.Error || Error.InitWithStackError || EnsureStreamError || FlushError;
 
-pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!void {
+pub fn startInsert(c: *Client) StartInsertError!void {
     try c.ensureStream();
 
-    // todo: this seems wrong (KSWA)
-    const address = try c.allocator.print("[::ffff:127.0.0.1]:{d}", .{ c.port });
+    const address = try c.allocator.print("{f}", .{ c.stream.?.localAddress() });
     defer c.allocator.free(address);
 
     const timestamp = Io.Clock.real.now(c.io).toMicroseconds();
@@ -248,136 +257,11 @@ pub fn startInsert(c: *Client, query_str: []const u8) StartInsertError!void {
     try c.writer.writeString(""); // auth_hash
 
     try c.writer.writeVarInt(2); // stage: Complete
-    try c.writer.writeVarInt(@intFromEnum(CompressedData.CompressionMethod.LZ4)); // compression enabled
+    try c.writer.writeVarInt(1); // compression enabled
 
-    try c.writer.writeString(query_str);
+    try c.writer.writeString(START_INSERT_SQL);
 
-    // Empty Data Block
-    try c.writer.writeVarInt(@intFromEnum(packet.ClientPacket.Data));
-    try c.writer.writeString(""); // Block name
-
-    try c.writer.writeVarInt(1); // field: is_overflows
-    try c.writer.writeInt(u8, 0, .little); // is_overflows
-    try c.writer.writeVarInt(2); // field: bucket_num
-    try c.writer.writeInt(i32, -1, .little); // bucket_num
-    try c.writer.writeVarInt(0); // END
-
-    try c.writer.writeVarInt(0); // columns = 0
-    try c.writer.writeVarInt(0); // rows = 0
-    try c.writer.flush();
-
-    while (true) {
-        const packet_type = try c.reader.takeVarInt();
-        switch (@as(packet.ServerPacket, @enumFromInt(packet_type))) {
-            .Data => {
-                return try c.takeBlock();
-            },
-            .TableColumns => {
-                _ = try c.reader.takeString();
-                _ = try c.reader.takeString();
-            },
-            .Exception => {
-                const err_code = try c.reader.takeInt(u32, .little);
-                const name = try c.reader.takeString();
-                _ = name;
-                const msg = try c.reader.takeString();
-                const stack = try c.reader.takeString();
-
-                _ = try c.reader.takeByte();
-
-                c.last_error = try Error.initWithStack(
-                c.allocator,
-                Error.Code.fromInt(err_code),
-                msg,
-                stack,
-                );
-
-                return StartInsertError.QueryFailed;
-            },
-            else => {}
-        }
-    }
-}
-
-pub const ProcessQueryResponseError = error{
-QueryFailed
-} || Reader.Error || EnsureStreamError;
-
-pub fn processQueryResponse(c: *Client) ProcessQueryResponseError!void {
-    try c.ensureStream();
-
-    while (true) {
-        const packet_type = try c.reader.takeVarInt();
-
-        switch (@as(packet.ServerPacket, @enumFromInt(packet_type))) {
-            .Data => {
-                try c.takeBlock();
-            },
-            .Progress => {
-                _ = try c.reader.takeInt(u64, .little); // rows
-                _ = try c.reader.takeInt(u64, .little); // bytes
-                _ = try c.reader.takeInt(u64, .little); // total_rows
-                _ = try c.reader.takeInt(u64, .little); // written_rows
-                _ = try c.reader.takeInt(u64, .little); // written_bytes
-                _ = try c.reader.takeInt(u64, .little); // elapsed_ns
-            },
-            .TableColumns => {
-                _ = try c.reader.takeString();
-                _ = try c.reader.takeString();
-            },
-            .Log => {
-                // table_name - always empty
-                const table_name = try c.reader.takeString();
-                assert(std.mem.eql(u8, "", table_name));
-
-                const num_columns = try c.reader.takeVarInt();
-                assert(num_columns == 8);
-
-                const num_rows = try c.reader.takeVarInt();
-
-                var i: u32 = 0;
-                while (i < num_rows) : (i += 1) {
-                    // event_time
-                    _ = try c.reader.takeInt(u32, .little);
-                    // event_time_microseconds
-                    _ = try c.reader.takeInt(u32, .little);
-                    // host_name
-                    _ = try c.reader.takeString();
-                    // query_id
-                    _ = try c.reader.takeString();
-                    // thread_id
-                    _ = try c.reader.takeInt(u64, .little);
-                    // priority
-                    _ = try c.reader.takeInt(i8, .little);
-                    // source
-                    _ = try c.reader.takeString();
-                    // text
-                    _ = try c.reader.takeString();
-                }
-            },
-            .EndOfStream => {
-                return;
-            },
-            .Exception => {
-                const err_code = try c.reader.takeInt(u32, .little);
-                _ = try c.reader.takeString();
-                const msg = try c.reader.takeString();
-                const stack = try c.reader.takeString();
-
-                _ = try c.reader.takeByte(); // has_nested
-
-                c.last_error = try Error.initWithStack(
-                c.allocator,
-                Error.Code.fromInt(err_code),
-                msg,
-                stack,
-            );
-
-                return ProcessQueryResponseError.QueryFailed;
-            },
-            else => {},
-        }
-    }
+    try c.flush();
 }
 
 pub const WriteLogError = StartInsertError || InsertRowError || FlushError;
@@ -385,9 +269,9 @@ pub const WriteLogError = StartInsertError || InsertRowError || FlushError;
 pub fn writeLog(c: *Client, transactions: []Transaction) WriteLogError!void {
     defer c.bulk_insert.reset();
 
-    c.startInsert("INSERT INTO entries FORMAT Native") catch |err| {
+    c.startInsert() catch |err| {
         if (err == StartInsertError.QueryFailed) {
-            std.debug.print("Error: Query failed, {s}\n", .{c.last_error.?.message});
+            std.debug.print("Error: Query failed, {s}\n", .{c.err.?.message});
         }
         return err;
     };
@@ -401,7 +285,7 @@ pub fn writeLog(c: *Client, transactions: []Transaction) WriteLogError!void {
     // Flush any remaining rows
     try c.flush();
 
-    if (c.last_error) |err| {
+    if (c.err) |err| {
         std.debug.print("Error: Insert failed, {s}\n", .{err.message});
     }
 }
@@ -474,7 +358,7 @@ pub fn flush(c: *Client) FlushError!void {
 
         c.processQueryResponse() catch {};
 
-        if (c.last_error) |e| {
+        if (c.err) |e| {
             std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
         }
 
@@ -502,64 +386,142 @@ pub fn endOfStream(c: *Client) EndOfStreamError!void {
     try c.processQueryResponse();
 }
 
+pub const ProcessQueryResponseError = error{
+QueryFailed
+} || Reader.Error || EnsureStreamError;
+
+pub fn processQueryResponse(c: *Client) ProcessQueryResponseError!void {
+    try c.ensureStream();
+
+    while (true) {
+        const packet_type = try c.reader.takeVarInt();
+
+        switch (@as(packet.ServerPacket, @enumFromInt(packet_type))) {
+            .Data => {
+                try c.takeBlock();
+            },
+            .Progress => {
+                _ = try c.reader.takeInt(u64, .little); // rows
+                _ = try c.reader.takeInt(u64, .little); // bytes
+                _ = try c.reader.takeInt(u64, .little); // total_rows
+                _ = try c.reader.takeInt(u64, .little); // written_rows
+                _ = try c.reader.takeInt(u64, .little); // written_bytes
+                _ = try c.reader.takeInt(u64, .little); // elapsed_ns
+            },
+            .TableColumns => {
+                _ = try c.reader.takeString();
+                _ = try c.reader.takeString();
+            },
+            .Log => {
+                // table_name - always empty
+                const table_name = try c.reader.takeString();
+                assert(std.mem.eql(u8, "", table_name));
+
+                const num_columns = try c.reader.takeVarInt();
+                assert(num_columns == 8);
+
+                const num_rows = try c.reader.takeVarInt();
+
+                var i: u32 = 0;
+                while (i < num_rows) : (i += 1) {
+                    // event_time
+                    _ = try c.reader.takeInt(u32, .little);
+                    // event_time_microseconds
+                    _ = try c.reader.takeInt(u32, .little);
+                    // host_name
+                    _ = try c.reader.takeString();
+                    // query_id
+                    _ = try c.reader.takeString();
+                    // thread_id
+                    _ = try c.reader.takeInt(u64, .little);
+                    // priority
+                    _ = try c.reader.takeInt(i8, .little);
+                    // source
+                    _ = try c.reader.takeString();
+                    // text
+                    _ = try c.reader.takeString();
+                }
+            },
+            .EndOfStream => {
+                return;
+            },
+            .Exception => {
+                const err_code = try c.reader.takeInt(u32, .little);
+                _ = try c.reader.takeString();
+                const msg = try c.reader.takeString();
+                const stack = try c.reader.takeString();
+
+                _ = try c.reader.takeByte(); // has_nested
+
+                c.err = try Error.initWithStack(
+                c.allocator,
+                Error.Code.fromInt(err_code),
+                msg,
+                stack,
+            );
+
+                return ProcessQueryResponseError.QueryFailed;
+            },
+            else => {},
+        }
+    }
+}
+
 const testing = std.testing;
 
-// test "ensureStream recover lost connect" {
-//     const allocator = std.testing.allocator;
-//     const io = std.testing.io;
-//
-//     var client = try Client.init(
-//     allocator, 
-//     io, 
-//     "localhost", 
-//     9000, 
-//     .off, 
-//     "default", 
-//     "clickhouse", 
-//     "audit_log", 
-//     "ergo", 
-//     "kswa", 
-//     .{});
-//     defer client.deinit();
-//
-//     client.stream.?.deinit();
-//     client.stream = null;
-//
-//     try client.ensureStream();
-//
-//     try std.testing.expect(client.stream != null);
-// }
-//
-// test "startInsert ensure correct query info" {
-//     const allocator = std.testing.allocator;
-//     const io = std.testing.io;
-//
-//     const user_env_key = "USER";
-//     const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
-//     defer allocator.free(os_user);
-//
-//     var client = try Client.init(
-//     allocator, 
-//     io, 
-//     "localhost", 
-//     9000, 
-//     .off, 
-//     "default", 
-//     "clickhouse", 
-//     "audit_log", 
-//     "ergo", 
-//     "kswa", 
-//     .{});
-//     defer client.deinit();
-//
-//     try client.connect();
-//     defer client.disconnect();
-//
-//     try client.startInsert("INSERT INTO entries FORMAT Native");
-//
-//     try std.testing.expect(client.last_error == null);
-// }
-//
+test "ensureStream recover lost connect" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var client = try Client.init(
+    allocator, 
+    io, 
+    "localhost", 
+    9000, 
+    .off, 
+    "default", 
+    "clickhouse", 
+    "audit_log", 
+    "ergo", 
+    "kswa", 
+    .{});
+    defer client.deinit();
+
+    client.stream.?.deinit();
+    client.stream = null;
+
+    try client.ensureStream();
+
+    try std.testing.expect(client.stream != null);
+}
+
+test "startInsert ensure correct query info" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const user_env_key = "USER";
+    const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
+    defer allocator.free(os_user);
+
+    var client = try Client.init(
+    allocator, 
+    io, 
+    "localhost", 
+    9000, 
+    .off, 
+    "default", 
+    "clickhouse", 
+    "audit_log", 
+    "ergo", 
+    os_user, 
+    .{});
+    defer client.deinit();
+
+    try client.startInsert();
+
+    try std.testing.expect(client.err == null);
+}
+
 // test "readBlock ensure correct read | non-null current_block" {
 //     const allocator = std.testing.allocator;
 //
@@ -718,10 +680,10 @@ const testing = std.testing;
 //     // try std.testing.expectEqual(client.writer.?.end, client.reader.?.seek);
 //     // try std.testing.expectEqual(@as(Error, Error.QueryFailed), return_error.?);
 //     //
-//     // try std.testing.expect(client.last_error != null);
-//     // try std.testing.expectEqual(Error.Code.ServerError, client.last_error.?.code);
-//     // try std.testing.expectEqualStrings(err_msg, client.last_error.?.message);
-//     // try std.testing.expectEqualStrings(err_stack, client.last_error.?.stack_trace.?);
+//     // try std.testing.expect(client.err != null);
+//     // try std.testing.expectEqual(Error.Code.ServerError, client.err.?.code);
+//     // try std.testing.expectEqualStrings(err_msg, client.err.?.message);
+//     // try std.testing.expectEqualStrings(err_stack, client.err.?.stack_trace.?);
 // }
 //
 // test "writeLog" {
@@ -841,9 +803,9 @@ const testing = std.testing;
 //     var bulk: BulkInsert = .init(allocator);
 //     defer bulk.deinit();
 //
-//     client.startInsert("INSERT INTO entries FORMAT Native") catch |err| {
+//     client.startInsert() catch |err| {
 //         if (err == error.QueryFailed) {
-//             std.debug.print("Error: Query failed, {s}\n", .{client.last_error.?.message});
+//             std.debug.print("Error: Query failed, {s}\n", .{client.err.?.message});
 //         }
 //         return err;
 //     };
@@ -853,7 +815,7 @@ const testing = std.testing;
 //
 //     client.endOfStream() catch |err| {
 //         std.debug.print("Error: Close failed, {}\n", .{err});
-//         if (client.last_error) |e| {
+//         if (client.err) |e| {
 //             std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
 //         }
 //         return err;

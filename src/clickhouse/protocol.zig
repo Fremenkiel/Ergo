@@ -50,7 +50,15 @@ pub const ClientHello = struct {
 pub const ClientInfo = struct {
     pub const Error = Writer.Error || posix.GetHostNameError;
 
-    pub fn write(writer: *Writer, query_id: []const u8, initial_user: []const u8, initial_address: []const u8, initial_timestamp: i64, os_user: []const u8, application_name: []const u8) Error!void {
+    pub fn write(
+        writer: *Writer,
+        query_id: []const u8,
+        initial_user: []const u8,
+        initial_address: []const u8,
+        initial_timestamp: i64,
+        os_user: []const u8,
+        application_name: []const u8
+    ) Error!void {
         var hostname_buf: [posix.HOST_NAME_MAX]u8 = undefined;
         const hostname = try posix.gethostname(&hostname_buf);
 
@@ -123,6 +131,22 @@ pub const ServerInfo = struct {
         allocator.free(self.name);
         allocator.free(self.timezone);
         allocator.free(self.display_name);
+    }
+};
+
+
+pub const EmptyBlock = struct {
+    pub const Error = Writer.Error;
+
+    pub fn Write(writer: *Writer) Error!void {
+        try writer.writeVarInt(1); // field: is_overflows
+        try writer.writeInt(u8, 0, .little); // is_overflows
+        try writer.writeVarInt(2); // field: bucket_num
+        try writer.writeInt(i32, -1, .little); // bucket_num
+        try writer.writeVarInt(0); // END
+
+        try writer.writeVarInt(0); // columns = 0
+        try writer.writeVarInt(0); // rows = 0
     }
 };
 

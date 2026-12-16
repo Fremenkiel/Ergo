@@ -20,7 +20,7 @@ allocator: Allocator,
 table: []const u8,
 columns: [10]Column,
 batch_size: usize,
-current_row: usize,
+row_count: usize,
 compression_method: CompressedData.CompressionMethod,
 
 pub fn init(
@@ -30,7 +30,7 @@ allocator: Allocator
         .allocator = allocator,
         .table = "entries",
         .batch_size = 1000,
-        .current_row = 0,
+        .row_count = 0,
         .compression_method = .LZ4,
         .columns = .{
             .init(allocator, "event_time", "DateTime64", .DateTime64),
@@ -75,14 +75,14 @@ pub fn addRow(b: *BulkInsert, values: []const Value) AddRowError!bool {
         try b.addValue(&b.columns[i], value);
     }
 
-    b.current_row += 1;
-    return b.current_row >= b.batch_size;
+    b.row_count += 1;
+    return b.row_count >= b.batch_size;
 }
 
 pub const FlushError = SerializeError || CompressedData.Error;
 
 pub fn flush(b: *BulkInsert, writer: *Writer) FlushError!void {
-    if (b.current_row == 0) return;
+    if (b.row_count == 0) return;
 
     try writer.writeVarInt(@intFromEnum(packet.ClientPacket.Data));
     try writer.writeString("");
@@ -113,44 +113,48 @@ pub fn serialize(b: *BulkInsert) SerializeError![]u8 {
 
     var writer = Writer.init(&aw.writer);
 
-    // 1. Block info
-    try writer.writeVarInt(1);
-    try writer.writeInt(u8, 0, .little);
-    try writer.writeVarInt(2);
-    try writer.writeInt(i32, -1, .little);
-    try writer.writeVarInt(0);
+    if (b.row_count > 0) {
+        // 1. Block info
+        try writer.writeVarInt(1); // field: is_overflows
+        try writer.writeInt(u8, 0, .little); // is_overflows
+        try writer.writeVarInt(2); // field: bucket_num
+        try writer.writeInt(i32, -1, .little); // bucket_num
+        try writer.writeVarInt(0); // END
 
-    // 2. Columns and rows
-    try writer.writeVarInt(b.columns.len);
-    try writer.writeVarInt(b.current_row);
+        // 2. Columns and rows
+        try writer.writeVarInt(b.columns.len); // columns
+        try writer.writeVarInt(b.row_count); // rows
 
-    // 3. For each column
-    for (b.columns) |col| {
-        try writer.writeString(col.name);
-        try writer.writeString(col.type_name);
+        // 3. For each column
+        for (b.columns) |col| {
+            try writer.writeString(col.name);
+            try writer.writeString(col.type_name);
 
-        switch (col.type) {
-            .LowCardinality => {
-                try writer.writeInt(u64, 1, .little);
-                try writer.writeInt(u64, @intCast(0x0601), .little);
-                try writer.writeInt(u64, col.key_count, .little);
-                var it = col.lc_keys.keyIterator();
-                while (it.next()) |key_ptr| {
-                    try writer.writeString(key_ptr.*);
-                }
-                try writer.writeInt(u64, b.current_row, .little);
-            },
-            .Array => {
-                try writer.writeAll(col.array_offset.items);
-            },
-            .Map => {
-                try writer.writeAll(col.array_offset.items);
-                try writer.writeAll(col.map_keys.items);
-            },
-            else => {}
+            switch (col.type) {
+                .LowCardinality => {
+                    try writer.writeInt(u64, 1, .little);
+                    try writer.writeInt(u64, @intCast(0x0601), .little);
+                    try writer.writeInt(u64, col.key_count, .little);
+                    var it = col.lc_keys.keyIterator();
+                    while (it.next()) |key_ptr| {
+                        try writer.writeString(key_ptr.*);
+                    }
+                    try writer.writeInt(u64, b.row_count, .little);
+                },
+                .Array => {
+                    try writer.writeAll(col.array_offset.items);
+                },
+                .Map => {
+                    try writer.writeAll(col.array_offset.items);
+                    try writer.writeAll(col.map_keys.items);
+                },
+                else => {}
+            }
+            try writer.writeAll(col.data.items);
         }
-        try writer.writeAll(col.data.items);
     }
+
+    try protocol.EmptyBlock.Write(&writer);
 
     var final_arr = aw.toArrayList();
     return final_arr.toOwnedSlice(b.allocator);
@@ -232,7 +236,7 @@ pub fn reset(b: *BulkInsert) void {
     for (&b.columns) |*column| {
         column.data.clearRetainingCapacity();
     }
-    b.current_row = 0;
+    b.row_count = 0;
 }
 
 pub const ParseIp4ToBytesError = error{

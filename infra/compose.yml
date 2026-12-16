@@ -35,7 +35,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1024M
+          memory: 2G
 
   ch:
     container_name: ch
@@ -50,7 +50,7 @@ services:
       - '8123:8123'
       - '9000:9000'
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "127.0.0.1:8123/ping"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8123/ping"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -58,4 +58,4 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          memory: 3G

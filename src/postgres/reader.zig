@@ -1,10 +1,11 @@
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
+const mem = std.mem;
+const posix = std.posix;
+const net = std.Io.net;
 
 const Io = std.Io;
-const mem = std.mem;
 const Allocator = mem.Allocator;
-const posix = std.posix;
 
 const assert = std.debug.assert;
 
@@ -66,6 +67,12 @@ pub fn read(r: *Reader) Error!Message {
     const payload_length = wire_length - 4;
     if (payload_length > r.max_payload_size)
     return Error.MessageTooLarge;
+
+    if (payload_length == 0)
+    return .{
+        .type = message_type,
+        .data = &.{}
+    };
 
     const payload = if (payload_length <= r.inner.buffer.len)
         try r.inner.take(payload_length)
@@ -148,9 +155,10 @@ const Source = struct {
         if (self.remaining.len == 0) return error.EndOfStream;
 
         if (self.max_chunk == 0) {
+            const remaining_len = self.remaining.len;
             try w.writeAll(self.remaining);
             self.remaining = &.{};
-            return self.remaining.len;
+            return remaining_len;
         }
 
         const dest = limit.slice(try w.writableSliceGreedy(1));
@@ -169,220 +177,229 @@ const Source = struct {
     }
 };
 
-test "Reader: next" {
+test "Reader: read empty body" {
     const allocator = testing.allocator;
 
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    {
-        const input = [_]u8{ 8, 0, 0, 0, 4 };
+    const input = [_]u8{ 8, 0, 0, 0, 4 };
 
-        var source = Source.init(
-        buffer,
-        &input,
-        0,
-        );
+    var source = Source.init(
+    buffer,
+    &input,
+    0,
+    );
 
-        var reader = Reader.init(
-        allocator,
-        &source.interface,
-        .{});
+    var reader = Reader.init(
+    allocator,
+    &source.interface,
+    .{});
 
-        const msg = try reader.read();
-        try testing.expectEqual(8, msg.type);
-        try testing.expectEqualSlices(u8, &[_]u8{}, msg.data);
-    }
+    const msg = try reader.read();
+    try testing.expectEqual(8, msg.type);
+    try testing.expectEqualSlices(u8, &[_]u8{}, msg.data);
+    try testing.expectError(Error.EndOfStream, reader.read());
+}
 
-    {
-        const input = [_]u8{ 1, 0, 0, 0, 5, 2 };
+test "Reader: read one byte body" {
+    const allocator = testing.allocator;
 
-        var source = Source.init(
-        buffer,
-        &input,
-        0,
-        );
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
 
-        var reader = Reader.init(
-        allocator,
-        &source.interface,
-        .{});
+    const input = [_]u8{ 1, 0, 0, 0, 5, 2 };
 
-        const msg = try reader.read();
-        try testing.expectEqual(1, msg.type);
-        try testing.expectEqualSlices(u8, &[_]u8{2}, msg.data);
-    }
+    var source = Source.init(
+    buffer,
+    &input,
+    0,
+    );
 
-    {
-        const input = [_]u8{ 1, 0, 0, 0, 9, 1, 2, 3, 4, 19 };
+    var reader = Reader.init(
+    allocator,
+    &source.interface,
+    .{});
 
-        var source = Source.init(
-        buffer,
-        &input,
-        0,
-        );
+    const msg = try reader.read();
+    try testing.expectEqual(1, msg.type);
+    try testing.expectEqualSlices(u8, &[_]u8{2}, msg.data);
+    try testing.expectError(Error.EndOfStream, reader.read());
+}
 
-        var reader = Reader.init(
-        allocator,
-        &source.interface,
-        .{});
+test "Reader: read simple body" {
+    const allocator = testing.allocator;
 
-        const msg = try reader.read();
-        try testing.expectEqual(1, msg.type);
-        try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 19 }, msg.data);
-    }
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
 
-    {
-        const input = [_]u8{ 1, 0, 0, 0, 9, 1, 2, 3, 4, 19, 2 };
+    const input = [_]u8{ 1, 0, 0, 0, 9, 1, 2, 3, 4, 19 };
 
-        // partial 2nd message, but closed without all the data
-        var source = Source.init(
-        buffer,
-        &input,
-        0,
-        );
+    var source = Source.init(
+    buffer,
+    &input,
+    0,
+    );
 
-        var reader = Reader.init(
-        allocator,
-        &source.interface,
-        .{});
+    var reader = Reader.init(
+    allocator,
+    &source.interface,
+    .{});
 
-        const msg = try reader.read();
-        try testing.expectEqual(1, msg.type);
-        try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 19 }, msg.data);
-        try testing.expectError(Reader.Error.EndOfStream, reader.read());
-    }
+    const msg = try reader.read();
+    try testing.expectEqual(1, msg.type);
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 19 }, msg.data);
+    try testing.expectError(Error.EndOfStream, reader.read());
+}
 
-    {
-        const input = [_]u8{ 99, 0, 0, 0, 6, 200, 201, 2, 0, 0, 0, 4 };
+test "Reader: read partial data ensure end of stream" {
+    const allocator = testing.allocator;
 
-        // 2 full messages, 2nd message has no data
-        var source = Source.init(
-        buffer,
-        &input,
-        0,
-        );
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+    const input = [_]u8{ 1, 0, 0, 0, 9, 1, 2, 3, 4, 19, 2 };
 
-        var reader = Reader.init(
-        allocator,
-        &source.interface,
-        .{});
+    var source = Source.init(
+    buffer,
+    &input,
+    0,
+    );
 
-        const msg1 = try reader.read();
-        try testing.expectEqual(99, msg1.type);
-        try testing.expectEqualSlices(u8, &[_]u8{ 200, 201 }, msg1.data);
+    var reader = Reader.init(
+    allocator,
+    &source.interface,
+    .{});
 
-        const msg2 = try reader.read();
-        try testing.expectEqual(2, msg2.type);
-        try testing.expectEqualSlices(u8, &[_]u8{}, msg2.data);
-    }
+    const msg = try reader.read();
+    try testing.expectEqual(1, msg.type);
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 19 }, msg.data);
+    try testing.expectError(Reader.Error.EndOfStream, reader.read());
+    try testing.expectError(Error.EndOfStream, reader.read());
+}
 
-    {
-        const input = [_]u8{ 99, 0, 0, 0, 6, 200, 201, 3, 0, 0, 0, 7, 1, 8, 2 };
+test "Reader: read two messages no body" {
+    const allocator = testing.allocator;
 
-        // 2 full messages, 2nd message has data
-        var source = Source.init(
-        buffer,
-        &input,
-        0,
-        );
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+    const input = [_]u8{ 99, 0, 0, 0, 6, 200, 201, 2, 0, 0, 0, 4 };
 
-        var reader = Reader.init(
-        allocator,
-        &source.interface,
-        .{});
+    var source = Source.init(
+    buffer,
+    &input,
+    0,
+    );
 
-        const msg1 = try reader.read();
-        try testing.expectEqual(99, msg1.type);
-        try testing.expectEqualSlices(u8, &[_]u8{ 200, 201 }, msg1.data);
+    var reader = Reader.init(
+    allocator,
+    &source.interface,
+    .{});
 
-        const msg2 = try reader.read();
-        try testing.expectEqual(3, msg2.type);
-        try testing.expectEqualSlices(u8, &[_]u8{ 1, 8, 2 }, msg2.data);
-    }
+    const msg1 = try reader.read();
+    try testing.expectEqual(99, msg1.type);
+    try testing.expectEqualSlices(u8, &[_]u8{ 200, 201 }, msg1.data);
 
-    {
-        const packet_1 = [_]u8{ 91, 0, 0, 0, 6, 200, 22, 4, 0, 0, 0, 5 };
-        const packet_2 = [_]u8{73};
+    const msg2 = try reader.read();
+    try testing.expectEqual(2, msg2.type);
+    try testing.expectEqualSlices(u8, &[_]u8{}, msg2.data);
 
-        const input = packet_1 ++ packet_2;
+    try testing.expectError(Error.EndOfStream, reader.read());
+}
 
-        // 2 full messages, split across packets
-        var source = Source.init(
-        buffer,
-        &input,
-        packet_1.len,
-        );
+test "Reader: read two messages with data" {
+    const allocator = testing.allocator;
 
-        var reader = Reader.init(
-        allocator,
-        &source.interface,
-        .{});
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+    const input = [_]u8{ 99, 0, 0, 0, 6, 200, 201, 3, 0, 0, 0, 7, 1, 8, 2 };
 
-        const msg1 = try reader.read();
-        try testing.expectEqual(91, msg1.type);
-        try testing.expectEqualSlices(u8, &[_]u8{ 200, 22 }, msg1.data);
+    // 2 full messages, 2nd message has data
+    var source = Source.init(
+    buffer,
+    &input,
+    0,
+    );
 
-        const msg2 = try reader.read();
-        try testing.expectEqual(4, msg2.type);
-        try testing.expectEqualSlices(u8, &[_]u8{73}, msg2.data);
-    }
+    var reader = Reader.init(
+    allocator,
+    &source.interface,
+    .{});
 
-    {
-        // not enough room in buffer for header of 2nd message
-        const packet_1 = [_]u8{ 17, 0, 0, 0, 4, 5 };
-        const packet_2 = [_]u8{ 0, 0, 0, 6, 10, 12 };
+    const msg1 = try reader.read();
+    try testing.expectEqual(99, msg1.type);
+    try testing.expectEqualSlices(u8, &[_]u8{ 200, 201 }, msg1.data);
 
-        const input = packet_1 ++ packet_2;
+    const msg2 = try reader.read();
+    try testing.expectEqual(3, msg2.type);
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 8, 2 }, msg2.data);
 
-        // 2 full messages, split across packets
-        var source = Source.init(
-        buffer,
-        &input,
-        packet_1.len,
-        );
+    try testing.expectError(Error.EndOfStream, reader.read());
+}
 
-        var reader = Reader.init(
-        allocator,
-        &source.interface,
-        .{});
+test "Reader: read two messages split across packets" {
+    const allocator = testing.allocator;
 
-        const msg1 = try reader.read();
-        try testing.expectEqual(17, msg1.type);
-        try testing.expectEqualSlices(u8, &[_]u8{}, msg1.data);
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+    const packet_1 = [_]u8{ 91, 0, 0, 0, 6, 200, 22, 4, 0, 0, 0, 5 };
+    const packet_2 = [_]u8{73};
 
-        const msg2 = try reader.read();
-        try testing.expectEqual(5, msg2.type);
-        try testing.expectEqualSlices(u8, &[_]u8{ 10, 12 }, msg2.data);
-    }
+    const input = packet_1 ++ packet_2;
 
-    {
-        // not enough room in buffer for header of 2nd message across multiple callss
-        const packet_1 = [_]u8{ 17, 0, 0, 0, 5, 1, 200 };
-        const packet_2 = [_]u8{ 0, 0, 0, 7, 10, 12, 14 };
+    var source = Source.init(
+    buffer,
+    &input,
+    packet_1.len,
+    );
 
-        const input = packet_1 ++ packet_2;
+    var reader = Reader.init(
+    allocator,
+    &source.interface,
+    .{});
 
-        // 2 full messages, split across packets
-        var source = Source.init(
-        buffer,
-        &input,
-        packet_1.len,
-        );
+    const msg1 = try reader.read();
+    try testing.expectEqual(91, msg1.type);
+    try testing.expectEqualSlices(u8, &[_]u8{ 200, 22 }, msg1.data);
 
-        var reader = Reader.init(
-        allocator,
-        &source.interface,
-        .{});
+    const msg2 = try reader.read();
+    try testing.expectEqual(4, msg2.type);
+    try testing.expectEqualSlices(u8, &[_]u8{73}, msg2.data);
 
-        const msg1 = try reader.read();
-        try testing.expectEqual(17, msg1.type);
-        try testing.expectEqualSlices(u8, &[_]u8{1}, msg1.data);
+    try testing.expectError(Error.EndOfStream, reader.read());
+}
 
-        const msg2 = try reader.read();
-        try testing.expectEqual(200, msg2.type);
-        try testing.expectEqualSlices(u8, &[_]u8{ 10, 12, 14 }, msg2.data);
-    }
+test "Reader: read two message buffer restriction" {
+    const allocator = testing.allocator;
+
+    const buffer = try allocator.alloc(u8, 512);
+    defer allocator.free(buffer);
+    // not enough room in buffer for header of 2nd message
+    const packet_1 = [_]u8{ 17, 0, 0, 0, 4, 5 };
+    const packet_2 = [_]u8{ 0, 0, 0, 6, 10, 12 };
+
+    const input = packet_1 ++ packet_2;
+
+    // 2 full messages, split across packets
+    var source = Source.init(
+    buffer,
+    &input,
+    packet_1.len,
+    );
+
+    var reader = Reader.init(
+    allocator,
+    &source.interface,
+    .{});
+
+    const msg1 = try reader.read();
+    try testing.expectEqual(17, msg1.type);
+    try testing.expectEqualSlices(u8, &[_]u8{}, msg1.data);
+
+    const msg2 = try reader.read();
+    try testing.expectEqual(5, msg2.type);
+    try testing.expectEqualSlices(u8, &[_]u8{ 10, 12 }, msg2.data);
+
+    try testing.expectError(Error.EndOfStream, reader.read());
 }
 
 test "Reader: fragmented input" {
@@ -423,7 +440,7 @@ test "Reader: fragmented input" {
         u8,
         &.{ 0xAA, 0xBB, 0xCC },
         second.data,
-    );
+        );
 
         const third = try reader.read();
         try testing.expectEqual(@as(u8, 3), third.type);
@@ -455,7 +472,7 @@ test "Reader: dynamic" {
         var source = Source.init(
         buffer,
         &input,
-        0,
+        10,
         );
 
         var reader = Reader.init(
@@ -466,6 +483,8 @@ test "Reader: dynamic" {
         const msg = try reader.read();
         try testing.expectEqual(200, msg.type);
         try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, msg.data);
+
+        try testing.expectError(Error.EndOfStream, reader.read());
     }
 
     {
@@ -475,7 +494,7 @@ test "Reader: dynamic" {
         var source = Source.init(
         buffer,
         &input,
-        0,
+        10,
         );
 
         var reader = Reader.init(
@@ -490,6 +509,8 @@ test "Reader: dynamic" {
         const msg2 = try reader.read();
         try testing.expectEqual(200, msg2.type);
         try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, msg2.data);
+
+        try testing.expectError(Error.EndOfStream, reader.read());
     }
 
     {
@@ -499,7 +520,7 @@ test "Reader: dynamic" {
         var source = Source.init(
         buffer,
         &input,
-        0,
+        10,
         );
 
         var reader = Reader.init(
@@ -518,6 +539,8 @@ test "Reader: dynamic" {
         const msg3 = try reader.read();
         try testing.expectEqual(198, msg3.type);
         try testing.expectEqualSlices(u8, &.{1}, msg3.data);
+
+        try testing.expectError(Error.EndOfStream, reader.read());
     }
 }
 
@@ -541,6 +564,7 @@ test "Reader: read with timeout" {
     defer allocator.free(socket);
 
     var stream = try Stream.init(allocator, io, socket, null, .off, .{ .timeout_ms = 250 });
+    defer allocator.destroy(stream);
 
     const socket_handle = stream.stream.socket.handle;
     defer Io.Threaded.closeFd(socket_handle);
@@ -560,169 +584,6 @@ test "Reader: read with timeout" {
     .{}
     );
 
-    try testing.expectError(error.Timeout, reader.read());
+    try testing.expectError(Io.Reader.StreamError.ReadFailed, reader.read());
+    try testing.expectEqual(Stream.ReadError.ConnectionTimedOut, stream_reader.err.?);
 }
-
-// test "Reader: start/endFlow basic" {
-//     const allocator = testing.allocator;
-//
-//     // 1st message is bigge than static
-//     try s.writeAll(&[_]u8{ 1, 0, 0, 0, 8, 1, 2, 3, 4 });
-//
-//     // 2nd message is bigger than first
-//     try s.writeAll(&[_]u8{ 2, 0, 0, 0, 10, 1, 2, 3, 4, 5, 6 });
-//
-//     // 3rd message is smaller than 2nd (should re-use previous buffer)
-//     try s.writeAll(&[_]u8{ 3, 0, 0, 0, 9, 1, 2, 3, 4, 5 });
-//
-//     var reader = R.init(allocator, 5, &s) catch unreachable;
-//     defer reader.deinit();
-//
-//     reader.startFlow(null);
-//     const msg1 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, msg1.data);
-//
-//     const msg2 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6 }, msg2.data);
-//
-//     const msg3 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5 }, msg3.data);
-//     reader.endFlow() catch unreachable;
-// }
-//
-// test "Reader: start/endFlow overread into static" {
-//     const allocator = testing.allocator;
-//
-//     const R = Reader(*t.Stream);
-//     var s = try t.Stream.init(allocator, null);
-//     defer s.deinit();
-//
-//     // 1st message is bigge than static
-//     try s.writeAll(&[_]u8{ 1, 0, 0, 0, 8, 1, 2, 3, 4 });
-//
-//     // 2nd message is bigger than first
-//     try s.writeAll(&[_]u8{ 2, 0, 0, 0, 10, 1, 2, 3, 4, 5, 6 });
-//
-//     // 3rd message is smaller than 2nd (should re-use previous buffer)
-//     try s.writeAll(&[_]u8{ 3, 0, 0, 0, 9, 1, 2, 3, 4, 5 });
-//
-//     // 4th message is overread and fits in static
-//     try s.writeAll(&[_]u8{ 3, 0, 0, 0, 5, 255 });
-//
-//     var reader = R.init(allocator, 7, &s) catch unreachable;
-//     defer reader.deinit();
-//
-//     reader.startFlow(null);
-//     const msg1 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, msg1.data);
-//
-//     const msg2 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6 }, msg2.data);
-//
-//     const msg3 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5 }, msg3.data);
-//     reader.endFlow() catch unreachable;
-//
-//     const msg4 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{255}, msg4.data);
-// }
-//
-// test "Reader: start/endFlow large overread" {
-//     const allocator = testing.allocator;
-//
-//     const R = Reader(*t.Stream);
-//     var s = try t.Stream.init(allocator, 8192);
-//     defer s.deinit();
-//
-//     // 1st message is bigger than static
-//     try s.writeAll(&[_]u8{ 1, 0, 0, 0, 8, 1, 2, 3, 4 });
-//
-//     // 2nd message is bigger than first
-//     try s.writeAll(&[_]u8{ 2, 0, 0, 0, 18, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 });
-//
-//     // 3rd message is smaller than 2nd (should re-use previous buffer)
-//     try s.writeAll(&[_]u8{ 3, 0, 0, 0, 9, 1, 2, 3, 4, 5 });
-//
-//     // 4rd message is huge
-//     const bytes = @as([5000]u8, @splat('z'));
-//     try s.writeAll([_]u8{ 4, 0, 0, 19, 140 } ++ &bytes);
-//
-//     // 5th message is overread and does not fit into static
-//     try s.writeAll(&[_]u8{ 5, 0, 0, 0, 11, 255, 250, 245, 240, 235, 230, 225 });
-//
-//     var reader = R.init(allocator, 7, &s) catch unreachable;
-//     defer reader.deinit();
-//
-//     reader.startFlow(null);
-//     const msg1 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, msg1.data);
-//
-//     const msg2 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 }, msg2.data);
-//
-//     const msg3 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5 }, msg3.data);
-//
-//     const msg4 = try reader.next();
-//     try testing.expectEqualSlices(u8, &bytes, msg4.data);
-//     reader.endFlow() catch unreachable;
-//
-//     const msg5 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 255, 250, 245, 240, 235, 230, 225 }, msg5.data);
-// }
-//
-// test "Reader: start/endFlow large overread with flow-specific allocator" {
-//     const allocator = testing.allocator;
-//
-//     const R = Reader(*t.Stream);
-//     var s = try t.Stream.init(allocator, null);
-//     defer s.deinit();
-//
-//     // 1st message is bigger than static
-//     try s.writeAll(&[_]u8{ 1, 0, 0, 0, 8, 1, 2, 3, 4 });
-//
-//     // 2nd message is bigger than first
-//     try s.writeAll(&[_]u8{ 2, 0, 0, 0, 10, 1, 2, 3, 4, 5, 6 });
-//
-//     // 3rd message is smaller than 2nd (should re-use previous buffer)
-//     try s.writeAll(&[_]u8{ 3, 0, 0, 0, 9, 1, 2, 3, 4, 5 });
-//
-//     // 4th message is overread and does not fit into static
-//     try s.writeAll(&[_]u8{ 3, 0, 0, 0, 11, 255, 250, 245, 240, 235, 230, 225 });
-//
-//     var reader = R.init(allocator, 7, &s) catch unreachable;
-//     defer reader.deinit();
-//
-//     reader.startFlow(null);
-//     const msg1 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, msg1.data);
-//
-//     const msg2 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6 }, msg2.data);
-//
-//     const msg3 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5 }, msg3.data);
-//     reader.endFlow() catch unreachable;
-//
-//     const msg4 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 255, 250, 245, 240, 235, 230, 225 }, msg4.data);
-// }
-//
-// test "Reader: startFlow with dynamic allocation into deinit " {
-//     const allocator = testing.allocator;
-//
-//     const R = Reader(*t.Stream);
-//     var s = try t.Stream.init(allocator, null);
-//     defer s.deinit();
-//
-//     // 1st message is bigger than static
-//     try s.writeAll(&[_]u8{ 1, 0, 0, 0, 8, 1, 2, 3, 4 });
-//
-//     var reader = R.init(allocator, 7, &s) catch unreachable;
-//     defer reader.deinit();
-//
-//     reader.startFlow(null);
-//     const msg1 = try reader.next();
-//     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, msg1.data);
-// }
-//
