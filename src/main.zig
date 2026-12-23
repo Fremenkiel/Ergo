@@ -69,13 +69,16 @@ test "test:main:beforeAll" {
 //     const allocator = testing.allocator;
 //     const io = testing.io;
 //
-//     var database = try phantom.Phantom.init(allocator, io, "./test/template.db", "/tmp/ergo", .{});
-//     defer database.deinit();
-//
-//     try database.spawn();
-//
-//     const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
-//     defer allocator.free(socket);
+    // var template = try phantom.PostgresTemplate.init(allocator, io, "./test/template.db", "/tmp/ergo", );
+    // defer template.deinit();
+    //
+    // var instance = try template.spawn(.{
+    //     .log_level = .err
+    // });
+    // defer instance.deinit();
+    //
+    // const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.socket_path });
+    // defer allocator.free(socket);
 //
 //     const db_name = try t.randomDbName(allocator, io);
 //     defer allocator.free(db_name);
@@ -142,13 +145,16 @@ test "test:main:beforeAll" {
 //     const allocator = testing.allocator;
 //     const io = testing.io;
 //
-//     var database = try phantom.Phantom.init(allocator, io, "./test/template.db", "/tmp/ergo", .{});
-//     defer database.deinit();
-//
-//     try database.spawn();
-//
-//     const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
-//     defer allocator.free(socket);
+    // var template = try phantom.PostgresTemplate.init(allocator, io, "./test/template.db", "/tmp/ergo", );
+    // defer template.deinit();
+    //
+    // var instance = try template.spawn(.{
+    //     .log_level = .err
+    // });
+    // defer instance.deinit();
+    //
+    // const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.socket_path });
+    // defer allocator.free(socket);
 //
 //     const db_name = try t.randomDbName(allocator, io);
 //     defer allocator.free(db_name);
@@ -285,13 +291,16 @@ test "test:main:beforeAll" {
 //     const allocator = testing.allocator;
 //     const io = testing.io;
 //
-//     var database = try phantom.Phantom.init(allocator, io, "./test/template.db", "/tmp/ergo", .{});
-//     defer database.deinit();
-//
-//     try database.spawn();
-//
-//     const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
-//     defer allocator.free(socket);
+    // var template = try phantom.PostgresTemplate.init(allocator, io, "./test/template.db", "/tmp/ergo", );
+    // defer template.deinit();
+    //
+    // var instance = try template.spawn(.{
+    //     .log_level = .err
+    // });
+    // defer instance.deinit();
+    //
+    // const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.socket_path });
+    // defer allocator.free(socket);
 //
 //     const db_name = try t.randomDbName(allocator, io);
 //     defer allocator.free(db_name);

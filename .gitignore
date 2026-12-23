@@ -5,4 +5,4 @@ zig-pkg/
 **/.DS_Store
 **/.cache
 deps/*
-test/*
+test

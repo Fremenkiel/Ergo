@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_ssl_tests = b.addRunArtifact(ssl_tests);
 
-    const phantom = b.dependency("zpg_phantom", .{
+    const phantom = b.dependency("phantom", .{
         .target = target,
         .optimize = optimize,
     });

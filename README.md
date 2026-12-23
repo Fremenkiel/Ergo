@@ -2,7 +2,6 @@
 Postgres audit log 
 
 ## refs
-https://github.com/facebook/zstd
 https://github.com/lz4/lz4/archive/refs/heads/dev.zip
 
 ## Be avare
@@ -25,6 +24,7 @@ https://github.com/0xrinegade/clickhouse-zig
 
 ## Setup
 Flag sql setup, roles, table setup.
+
 ### pg
 wal_level=logical
 
@@ -34,8 +34,30 @@ This results in the rows being streamed as they come in and not when the transac
 Having this flag on could result in data loss and rolled back rows being logged.
 
 ## Needed for test
-psql
-clickhouse-client
+
+Install PostgreSQL server binaries and development headers (`postgres`, `initdb`,
+`pg_ctl`, `psql`, `pg_config`), a C build toolchain, and the `clickhouse` binary.
+Then, as a non-root user, run:
+
+```sh
+make setup-db
+# Homebrew, if the server binaries are not on PATH:
+make setup-db PG_BIN=/opt/homebrew/opt/postgresql@18/bin
+```
+
+This creates stopped Phantom templates in `test/postgres/template.db` and
+`test/clickhouse/.clickhouse/servers/template`, including the PostgreSQL test
+roles, tables, publication and replication slot, and ClickHouse's
+`audit_log.entries` table. All source configuration and initialization files
+live in `config/`; generated copies and data live in the ignored `test/` tree.
+The PostgreSQL setup builds and installs `ergo_pgoutput` if it is missing, so the
+selected PostgreSQL installation must be writable and its development headers
+must be installed. Use a matching server and `PG_CONFIG` version.
+
+Repeated runs leave completed templates unchanged. To apply configuration or
+schema changes, remove the corresponding template directory and rerun setup
+(only while no tests are using it). The old `test/template.db` is left untouched.
+These templates use local-only test credentials and must not be used in production.
 
 
 # Gen SSL

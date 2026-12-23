@@ -9,9 +9,6 @@ const assert = debug.assert;
 
 const ergo = @import("src/ergo.zig");
 
-const phantom = @import("phantom");
-const Phantom = phantom.Phantom;
-
 const TestProcess = @import("src/testing/test_process.zig").TestProcess;
 
 const t = @import("src/t.zig");

@@ -551,16 +551,15 @@ test "Reader: read with timeout" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var database = try phantom.Phantom.init(allocator, io, "./test/template.db", "/tmp/ergo", .{
-        .log_level = .{
-            .fatal = .warn
-        },
+    var template = try phantom.PostgresTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp/ergo", );
+    defer template.deinit();
+
+    var instance = try template.spawn(.{
+        .log_level = .err
     });
-    defer database.deinit();
+    defer instance.deinit();
 
-    try database.spawn();
-
-    const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ database.socket_path });
+    const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.socket_path });
     defer allocator.free(socket);
 
     var stream = try Stream.init(allocator, io, socket, null, .off, .{ .timeout_ms = 250 });

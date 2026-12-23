@@ -6,7 +6,7 @@
     //
     // It is redundant to include "zig" in this name because it is already
     // within the Zig package namespace.
-    .name = .audit_log,
+    .name = .ergo,
     // This is a [Semantic Version](https://semver.org/).
     // In a future version of Zig it will be used for package deduplication.
     .version = "0.0.0",
@@ -22,23 +22,23 @@
     // original project's identity. Thus it is recommended to leave the comment
     // on the following line intact, so that it shows up in code reviews that
     // modify the field.
-    .fingerprint = 0xf6e1c0f5642844ec, // Changing this has security and trust implications.
+    .fingerprint = 0x8d78e5ba69e306bd, // Changing this has security and trust implications.
     // Tracks the earliest Zig version that the package considers to be a
     // supported use case.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     // This field is optional.
     // Each dependency must either provide a `url` and `hash`, or a `path`.
     // `zig build --fetch` can be used to fetch all dependencies of a package, recursively.
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
-        .zpg_phantom = .{
-            .url = "https://github.com/Fremenkiel/zpg-phantom/archive/refs/tags/v0.1.4.tar.gz",
-            .hash = "zpg_phantom-0.0.0-DtLgaeeYAACQ6MDoFyCu3AZkqwZtc-sgBGSvi-dmMqWZ",
-        },
         .translate_c = .{
             .url = "https://codeberg.org/ziglang/translate-c/archive/2.0.2.tar.gz",
             .hash = "translate_c-2.0.2-Q_BUWvBNBwBgPKQJPblip6M7AHNK_IPNPmyv4rSIQMQc",
+        },
+        .phantom = .{
+            .url = "https://github.com/Fremenkiel/phantom/archive/refs/tags/v1.0.0.tar.gz",
+            .hash = "phantom-1.0.0-89T4S0oPAQBuyT5XcoHij39vRc3ZQUOIBkPqHscxdcmU",
         },
     },
     // Specifies the set of files and directories that are included in this package.

@@ -1,0 +1,20 @@
+[postgres]
+host = "/tmp/pg/sock"
+database = "db"
+user = "db_rw"
+password = "12345678"
+sslmode.verify_full = "./ca.crt"
+slot = "wal_slot"
+publication = "db_pub"
+
+[clickhouse]
+host = "localhost"
+port = 9000
+database = "db"
+user = "default"
+password = "clickhouse"
+sslmode.verify_full = "./ca.crt"
+
+[replication]
+batch_size = 500
+flush_interval_ms = 360
