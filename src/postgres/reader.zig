@@ -551,7 +551,7 @@ test "Reader: read with timeout" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var template = try phantom.PostgresTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp/ergo", );
+    var template = try phantom.PostgresUnixTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp/ergo");
     defer template.deinit();
 
     var instance = try template.spawn(.{
@@ -559,7 +559,7 @@ test "Reader: read with timeout" {
     });
     defer instance.deinit();
 
-    const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.socket_path });
+    const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.endpoint.unix_path });
     defer allocator.free(socket);
 
     var stream = try Stream.init(allocator, io, socket, null, .off, .{ .timeout_ms = 250 });

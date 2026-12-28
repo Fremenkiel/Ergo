@@ -10,6 +10,8 @@ const packet = @import("packet.zig");
 
 const Reader = @import("Reader.zig");
 const Writer = @import("Writer.zig");
+const ServerError = @import("ServerError.zig");
+const ServerPacket = packet.ServerPacket;
 
 pub const CLIENT_VERSION_MAJOR: u64 = 1;
 pub const CLIENT_VERSION_MINOR: u64 = 0;
@@ -27,7 +29,7 @@ pub const ClientHello = struct {
         database: []const u8,
         application_name: []const u8,
     ) Error!void {
-        try writer.writeVarInt(@intFromEnum(packet.ClientPacket.Hello));
+        try writer.writeVarInt(@backingInt(packet.ClientPacket.Hello));
 
         try writer.writeString(application_name);
         try writer.writeVarInt(CLIENT_VERSION_MAJOR);
@@ -100,8 +102,17 @@ pub const ServerInfo = struct {
     pub fn read(allocator: Allocator, reader: *Reader) Error!@This() {
         const server_packet = try reader.takeVarInt();
 
-        if (server_packet != @intFromEnum(packet.ServerPacket.Hello)) {
-            return Error.InvalidServerPacket;
+        switch (@as(ServerPacket, @fromBackingInt(server_packet))) {
+            .Hello => {},
+            .Exception => {
+                const err = try packet.Exception.read(allocator, reader);
+                defer allocator.destroy(err);
+
+                err.log();
+
+                return Error.InvalidServerPacket;
+            },
+            else => return Error.InvalidServerPacket,
         }
 
         const name = try allocator.dupe(u8, try reader.takeString());
@@ -133,7 +144,6 @@ pub const ServerInfo = struct {
         allocator.free(self.display_name);
     }
 };
-
 
 pub const EmptyBlock = struct {
     pub const Error = Writer.Error;
@@ -171,7 +181,7 @@ test "sendHello: ensure correct encoding" {
     try ClientHello.write(&writer, username, password, database, application_name);
 
     const packet_type = try reader.takeVarInt();
-    try testing.expectEqual(@intFromEnum(packet.ClientPacket.Hello), packet_type);
+    try testing.expectEqual(@backingInt(packet.ClientPacket.Hello), packet_type);
 
     const name = try reader.takeString();
     try testing.expectEqualStrings(application_name, name);
@@ -307,7 +317,7 @@ test "readServerHello: ensure correct decoding" {
     const display = "Main";
     const version_patch = 453;
 
-    try writer.writeVarInt(@intFromEnum(packet.ServerPacket.Hello));
+    try writer.writeVarInt(@backingInt(ServerPacket.Hello));
     try writer.writeString(server_name);
     try writer.writeVarInt(major_version);
     try writer.writeVarInt(minor_version);

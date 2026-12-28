@@ -70,6 +70,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const zity = b.dependency("zity", .{
+        .target = target,
+        .release = optimize != .debug,
+    });
+
     // Main
     const exe = b.addExecutable(.{
         .name = "ergo",
@@ -81,6 +86,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "ssl", .module = ssl_module },
                 .{ .name = "lz4", .module = trans_liblz4.mod },
                 .{ .name = "phantom", .module = phantom.module("phantom")},
+                .{ .name = "zity", .module = zity.module("zity")},
             },
         }),
     });

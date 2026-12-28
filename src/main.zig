@@ -69,7 +69,7 @@ test "test:main:beforeAll" {
 //     const allocator = testing.allocator;
 //     const io = testing.io;
 //
-    // var template = try phantom.PostgresTemplate.init(allocator, io, "./test/template.db", "/tmp/ergo", );
+    // var template = try phantom.PostgresUnixTemplate.init(allocator, io, "./test/template.db", "/tmp/ergo");
     // defer template.deinit();
     //
     // var instance = try template.spawn(.{
@@ -77,7 +77,7 @@ test "test:main:beforeAll" {
     // });
     // defer instance.deinit();
     //
-    // const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.socket_path });
+    // const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.endpoint.unix_path });
     // defer allocator.free(socket);
 //
 //     const db_name = try t.randomDbName(allocator, io);
@@ -93,7 +93,7 @@ test "test:main:beforeAll" {
 //     var test_process = try TestProcess.spawn(allocator, io, &env, .{
 //         .argv = &[_][]const u8{
 //             "./zig-out/bin/ergo",
-//             "--config", "./test/config.toml",
+//             "--config", "./config/config.toml",
 //             "--postgres-host", socket,
 //             "--clickhouse-database", db_name,
 //         },
@@ -145,7 +145,7 @@ test "test:main:beforeAll" {
 //     const allocator = testing.allocator;
 //     const io = testing.io;
 //
-    // var template = try phantom.PostgresTemplate.init(allocator, io, "./test/template.db", "/tmp/ergo", );
+    // var template = try phantom.PostgresUnixTemplate.init(allocator, io, "./test/template.db", "/tmp/ergo");
     // defer template.deinit();
     //
     // var instance = try template.spawn(.{
@@ -153,7 +153,7 @@ test "test:main:beforeAll" {
     // });
     // defer instance.deinit();
     //
-    // const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.socket_path });
+    // const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.endpoint.unix_path });
     // defer allocator.free(socket);
 //
 //     const db_name = try t.randomDbName(allocator, io);
@@ -169,7 +169,7 @@ test "test:main:beforeAll" {
 //     var test_process = try TestProcess.spawn(allocator, io, &env, .{
 //         .argv = &[_][]const u8{
 //             "./zig-out/bin/ergo",
-//             "--config", "./test/config.toml",
+//             "--config", "./config/config.toml",
 //             "--postgres-host", socket,
 //             "--clickhouse-database", db_name,
 //             "--test-pause-at=transaction_received_before_enqueue"
@@ -291,7 +291,7 @@ test "test:main:beforeAll" {
 //     const allocator = testing.allocator;
 //     const io = testing.io;
 //
-    // var template = try phantom.PostgresTemplate.init(allocator, io, "./test/template.db", "/tmp/ergo", );
+    // var template = try phantom.PostgresUnixTemplate.init(allocator, io, "./test/template.db", "/tmp/ergo");
     // defer template.deinit();
     //
     // var instance = try template.spawn(.{
@@ -299,7 +299,7 @@ test "test:main:beforeAll" {
     // });
     // defer instance.deinit();
     //
-    // const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.socket_path });
+    // const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.endpoint.unix_path });
     // defer allocator.free(socket);
 //
 //     const db_name = try t.randomDbName(allocator, io);
@@ -315,7 +315,7 @@ test "test:main:beforeAll" {
 //     var test_process = try TestProcess.spawn(allocator, io, &env, .{
 //         .argv = &[_][]const u8{
 //             "./zig-out/bin/ergo",
-//             "--config", "./test/config.toml",
+//             "--config", "./config/config.toml",
 //             "--postgres-host", socket,
 //             "--clickhouse-database", db_name,
 //             "--test-pause-at=transaction_received_before_enqueue"

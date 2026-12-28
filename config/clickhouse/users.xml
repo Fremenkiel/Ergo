@@ -19,7 +19,7 @@
 
   <users>
     <default>
-      <password></password>
+      <password>clickhouse</password>
 
       <networks>
         <ip>127.0.0.1</ip>

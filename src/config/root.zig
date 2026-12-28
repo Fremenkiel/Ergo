@@ -101,7 +101,7 @@ test "load: ensure toml read" {
     const argv: std.process.Args = .{
         .vector = &[_][*:0]const u8{ 
         "ergo",
-        "--config", "./test/config.toml",
+        "--config", "./config/config.toml",
     }};
 
     var env_map = try std.process.Environ.createMap(std.testing.environ, allocator);
@@ -271,7 +271,7 @@ test "load: ensure correct override order" {
     const argv: std.process.Args = .{
         .vector = &[_][*:0]const u8{ 
             "ergo",
-            "--config", "./test/config.toml",
+            "--config", "./config/config.toml",
 
             "--help",
             "--test-pause-at=transaction_received_before_enqueue",

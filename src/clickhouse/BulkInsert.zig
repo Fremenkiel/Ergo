@@ -10,6 +10,7 @@ const types = @import("types.zig");
 const protocol = @import("protocol.zig");
 const packet = @import("packet.zig");
 
+const Block = @import("Block.zig");
 const Column = @import("Column.zig");
 const CompressedData = @import("CompressedData.zig");
 const Writer = @import("Writer.zig");
@@ -61,7 +62,6 @@ pub fn deinit(b: *BulkInsert) void {
         column.array_offset.clearRetainingCapacity();
         column.array_offset.deinit(b.allocator);
     }
-    // b.allocator.free(b.columns);
 }
 
 pub const AddRowError = error{
@@ -84,20 +84,13 @@ pub const FlushError = SerializeError || CompressedData.Error;
 pub fn flush(b: *BulkInsert, writer: *Writer) FlushError!void {
     if (b.row_count == 0) return;
 
-    try writer.writeVarInt(@intFromEnum(packet.ClientPacket.Data));
+    try writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
     try writer.writeString("");
 
     const serialized_data = try b.serialize();
     defer b.allocator.free(serialized_data);
 
-    var compressed = try CompressedData.compress(
-    b.allocator,
-    serialized_data,
-    b.compression_method,
-    );
-    defer compressed.deinit(b.allocator);
-
-    try writer.writeAll(compressed.data);
+    try Block.writeBody(b.allocator, writer, serialized_data, .LZ4);
 
     try writer.flush();
 
@@ -114,12 +107,7 @@ pub fn serialize(b: *BulkInsert) SerializeError![]u8 {
     var writer = Writer.init(&aw.writer);
 
     if (b.row_count > 0) {
-        // 1. Block info
-        try writer.writeVarInt(1); // field: is_overflows
-        try writer.writeInt(u8, 0, .little); // is_overflows
-        try writer.writeVarInt(2); // field: bucket_num
-        try writer.writeInt(i32, -1, .little); // bucket_num
-        try writer.writeVarInt(0); // END
+        try Block.writeInfo(&writer);
 
         // 2. Columns and rows
         try writer.writeVarInt(b.columns.len); // columns
@@ -154,7 +142,7 @@ pub fn serialize(b: *BulkInsert) SerializeError![]u8 {
         }
     }
 
-    try protocol.EmptyBlock.Write(&writer);
+    // try protocol.EmptyBlock.Write(&writer);
 
     var final_arr = aw.toArrayList();
     return final_arr.toOwnedSlice(b.allocator);

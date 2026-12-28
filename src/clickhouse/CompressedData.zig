@@ -42,6 +42,6 @@ pub fn deinit(c: *CompressedData, allocator: Allocator) void {
 }
 
 pub const CompressionMethod = enum(u8) {
-None = 0,
-LZ4 = 1,
+None = 0x02,
+LZ4 = 0x82,
 };

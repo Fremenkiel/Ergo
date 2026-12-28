@@ -10,16 +10,19 @@ const ArrayList = std.ArrayList;
 
 const assert = std.debug.assert;
 
+const phantom = @import("phantom");
 const ssl = @import("ssl");
+
 const TLS = ssl.TLS;
 
 const packet = @import("packet.zig");
 const protocol = @import("protocol.zig");
 
+const Block = @import("Block.zig");
 const Column = @import("Column.zig");
 const CompressedData = @import("CompressedData.zig");
 const BulkInsert = @import("BulkInsert.zig");
-const Error = @import("Error.zig");
+const ServerError = @import("ServerError.zig");
 const Transaction = @import("../Transaction.zig");
 const Reader = @import("Reader.zig");
 const Stream = @import("Stream.zig");
@@ -56,8 +59,9 @@ writer: Writer = undefined,
 
 bulk_insert: BulkInsert,
 server_info: ?protocol.ServerInfo = null,
+revision: u64 = undefined,
 
-err: ?*Error = null,
+err: ?*ServerError = null,
 
 pub const Opts = struct {
     keepalive: bool = true,
@@ -154,6 +158,7 @@ pub fn connect(c: *Client) ConnectError!void {
 
     try protocol.ClientHello.write(&c.writer, c.username, c.password, c.database, c.application_name);
     c.server_info = try protocol.ServerInfo.read(c.allocator, &c.reader);
+    c.revision = @min(protocol.PROTOCOL_VERSION, c.server_info.?.revision);
 }
 
 
@@ -200,9 +205,7 @@ pub const TakeBlockError = Reader.Error || EnsureStreamError;
 pub fn takeBlock(c: *Client) TakeBlockError!void {
     try c.ensureStream();
 
-    const revision = if (c.server_info) |info| info.revision else 0;
-
-    if (revision >= 50264) {
+    if (c.revision >= 50264) {
         // table_name
         _ = try c.reader.takeString();
     }
@@ -228,7 +231,7 @@ pub fn takeBlock(c: *Client) TakeBlockError!void {
 
 pub const StartInsertError = error{
 QueryFailed
-} || Allocator.Error || Reader.Error || Writer.Error || Error.InitWithStackError || EnsureStreamError || FlushError;
+} || Allocator.Error || Reader.Error || Writer.Error || ServerError.Error || EnsureStreamError || FlushError;
 
 pub fn startInsert(c: *Client) StartInsertError!void {
     try c.ensureStream();
@@ -240,7 +243,7 @@ pub fn startInsert(c: *Client) StartInsertError!void {
     const query_id = try c.allocator.print("ergo_bulk_{d}", .{timestamp});
     defer c.allocator.free(query_id);
 
-    try c.writer.writeVarInt(@intFromEnum(packet.ClientPacket.Query));
+    try c.writer.writeVarInt(@backingInt(packet.ClientPacket.Query));
     try c.writer.writeString(query_id);
 
     try protocol.ClientInfo.write(
@@ -261,7 +264,16 @@ pub fn startInsert(c: *Client) StartInsertError!void {
 
     try c.writer.writeString(START_INSERT_SQL);
 
+    const body = try Block.serializeEmpty(c.allocator);
+    defer c.allocator.free(body);
+
+    try c.writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
+    try c.writer.writeString(""); // table name, outside compression
+    try Block.writeBody(c.allocator, &c.writer, body, .LZ4);
+
     try c.flush();
+
+    try c.processQueryResponse();
 }
 
 pub const WriteLogError = StartInsertError || InsertRowError || FlushError;
@@ -271,7 +283,7 @@ pub fn writeLog(c: *Client, transactions: []Transaction) WriteLogError!void {
 
     c.startInsert() catch |err| {
         if (err == StartInsertError.QueryFailed) {
-            std.debug.print("Error: Query failed, {s}\n", .{c.err.?.message});
+            if (c.err) |e| e.log();
         }
         return err;
     };
@@ -283,11 +295,18 @@ pub fn writeLog(c: *Client, transactions: []Transaction) WriteLogError!void {
     }
 
     // Flush any remaining rows
+    try c.flushBulk();
+
+    const empty_body = try Block.serializeEmpty(c.allocator);
+    defer c.allocator.free(empty_body);
+
+    try c.writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
+    try c.writer.writeString("");
+    try Block.writeBody(c.allocator, &c.writer, empty_body, .LZ4);
+
     try c.flush();
 
-    if (c.err) |err| {
-        std.debug.print("Error: Insert failed, {s}\n", .{err.message});
-    }
+    try c.processQueryResponse();
 }
 
 pub const InsertRowError = Allocator.Error || BulkInsert.AddRowError || FlushError;
@@ -347,48 +366,38 @@ pub fn insertRow(c: *Client, row: Transaction.Row, meta: Transaction.Meta) !void
         .{ .IPv4 = meta.ip_address },
     };
 
-    if (try c.bulk_insert.addRow(&value)) try c.flush();
+    if (try c.bulk_insert.addRow(&value)) try c.flushBulk();
 }
 
-pub const FlushError = BulkInsert.FlushError;
+pub const FlushError = BulkInsert.FlushError || ProcessQueryResponseError || Writer.Error;
 
 pub fn flush(c: *Client) FlushError!void {
-    c.bulk_insert.flush(&c.writer) catch |err| {
+    c.writer.flush() catch |err| {
         std.debug.print("Error: Flush failed, {}\n", .{err});
 
-        c.processQueryResponse() catch {};
+        try c.processQueryResponse();
 
-        if (c.err) |e| {
-            std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
-        }
+        if (c.err) |e| e.log();
 
         return err;
     };
 }
 
-pub const EndOfStreamError = EnsureStreamError || Writer.Error || ProcessQueryResponseError;
+pub fn flushBulk(c: *Client) FlushError!void {
+    c.bulk_insert.flush(&c.writer) catch |err| {
+        std.debug.print("Error: Flush failed, {}\n", .{err});
 
-pub fn endOfStream(c: *Client) EndOfStreamError!void {
-    try c.ensureStream();
+        try c.processQueryResponse();
 
-    try c.writer.writeVarInt(@intFromEnum(packet.ClientPacket.Data));
-    try c.writer.writeString(""); // block name
-    try c.writer.writeVarInt(1); // is_overflows
-    try c.writer.writeInt(u8, 0, .little);
-    try c.writer.writeVarInt(2); // bucket_num
-    try c.writer.writeInt(i32, -1, .little);
-    try c.writer.writeVarInt(0); // end block info
+        if (c.err) |e| e.log();
 
-    try c.writer.writeVarInt(0); // num_columns = 0
-    try c.writer.writeVarInt(0); // num_rows = 0
-    try c.writer.flush();
-
-    try c.processQueryResponse();
+        return err;
+    };
 }
 
 pub const ProcessQueryResponseError = error{
 QueryFailed
-} || Reader.Error || EnsureStreamError;
+} || Reader.Error || EnsureStreamError || packet.Data.Error || packet.Progress.Error || packet.TableColumns.Error || packet.Log.Error || packet.Exception.Error || packet.ProfileInfo.Error || packet.ProfileEvents.Error;
 
 pub fn processQueryResponse(c: *Client) ProcessQueryResponseError!void {
     try c.ensureStream();
@@ -396,72 +405,22 @@ pub fn processQueryResponse(c: *Client) ProcessQueryResponseError!void {
     while (true) {
         const packet_type = try c.reader.takeVarInt();
 
-        switch (@as(packet.ServerPacket, @enumFromInt(packet_type))) {
+        switch (@as(packet.ServerPacket, @fromBackingInt(packet_type))) {
             .Data => {
-                try c.takeBlock();
-            },
-            .Progress => {
-                _ = try c.reader.takeInt(u64, .little); // rows
-                _ = try c.reader.takeInt(u64, .little); // bytes
-                _ = try c.reader.takeInt(u64, .little); // total_rows
-                _ = try c.reader.takeInt(u64, .little); // written_rows
-                _ = try c.reader.takeInt(u64, .little); // written_bytes
-                _ = try c.reader.takeInt(u64, .little); // elapsed_ns
-            },
-            .TableColumns => {
-                _ = try c.reader.takeString();
-                _ = try c.reader.takeString();
-            },
-            .Log => {
-                // table_name - always empty
-                const table_name = try c.reader.takeString();
-                assert(std.mem.eql(u8, "", table_name));
-
-                const num_columns = try c.reader.takeVarInt();
-                assert(num_columns == 8);
-
-                const num_rows = try c.reader.takeVarInt();
-
-                var i: u32 = 0;
-                while (i < num_rows) : (i += 1) {
-                    // event_time
-                    _ = try c.reader.takeInt(u32, .little);
-                    // event_time_microseconds
-                    _ = try c.reader.takeInt(u32, .little);
-                    // host_name
-                    _ = try c.reader.takeString();
-                    // query_id
-                    _ = try c.reader.takeString();
-                    // thread_id
-                    _ = try c.reader.takeInt(u64, .little);
-                    // priority
-                    _ = try c.reader.takeInt(i8, .little);
-                    // source
-                    _ = try c.reader.takeString();
-                    // text
-                    _ = try c.reader.takeString();
-                }
-            },
-            .EndOfStream => {
+                try packet.Data.take(&c.reader, c.revision);
                 return;
             },
+            .Progress => try packet.Progress.take(&c.reader),
+            .TableColumns => try packet.TableColumns.take(&c.reader),
+            .Log => try packet.Log.take(&c.reader),
+            .EndOfStream => return,
             .Exception => {
-                const err_code = try c.reader.takeInt(u32, .little);
-                _ = try c.reader.takeString();
-                const msg = try c.reader.takeString();
-                const stack = try c.reader.takeString();
-
-                _ = try c.reader.takeByte(); // has_nested
-
-                c.err = try Error.initWithStack(
-                c.allocator,
-                Error.Code.fromInt(err_code),
-                msg,
-                stack,
-            );
+                c.err = try packet.Exception.read(c.allocator, &c.reader);
 
                 return ProcessQueryResponseError.QueryFailed;
             },
+            .ProfileInfo => try packet.ProfileInfo.take(&c.reader, c.revision),
+            .ProfileEvents => try packet.ProfileEvents.take(&c.reader, c.revision),
             else => {},
         }
     }
@@ -473,11 +432,17 @@ test "ensureStream recover lost connect" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
+    var template = try phantom.ClickhouseTemplate.init(allocator, io, "./test/clickhouse/.clickhouse/servers/template", "/tmp/ergo");
+    defer template.deinit();
+
+    var instance = try template.spawn(.{ .log_level = .err });
+    defer instance.deinit();
+
     var client = try Client.init(
     allocator, 
     io, 
     "localhost", 
-    9000, 
+    instance.endpoint.port, 
     .off, 
     "default", 
     "clickhouse", 
@@ -503,11 +468,17 @@ test "startInsert ensure correct query info" {
     const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
     defer allocator.free(os_user);
 
+    var template = try phantom.ClickhouseTemplate.init(allocator, io, "./test/clickhouse/.clickhouse/servers/template", "/tmp/ergo");
+    defer template.deinit();
+
+    var instance = try template.spawn(.{ .log_level = .err });
+    defer instance.deinit();
+
     var client = try Client.init(
     allocator, 
     io, 
     "localhost", 
-    9000, 
+    instance.endpoint.port, 
     .off, 
     "default", 
     "clickhouse", 
@@ -519,67 +490,79 @@ test "startInsert ensure correct query info" {
 
     try client.startInsert();
 
+    const empty_body = try Block.serializeEmpty(allocator);
+    defer allocator.free(empty_body);
+
+    try client.writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
+    try client.writer.writeString("");
+    try Block.writeBody(allocator, &client.writer, empty_body, .LZ4);
+
+    try client.flush();
+
     try std.testing.expect(client.err == null);
 }
 
-// test "writeLog" {
-//     const allocator = std.testing.allocator;
-//     const io = std.testing.io;
-//
-//     const user_env_key = "USER";
-//     const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
-//     defer allocator.free(os_user);
-//
-//     var client = try Client.init(
-//     allocator,
-//     io,
-//     "localhost",
-//     9000,
-//     .off,
-//     "default",
-//     "clickhouse",
-//     "audit_log",
-//     "Ergo test",
-//     os_user,
-//     .{});
-//     defer client.deinit();
-//
-//     try client.connect();
-//     defer client.disconnect();
-//
-//     var audit_log = std.ArrayList(Transaction).empty;
-//     defer audit_log.deinit(allocator);
-//     try audit_log.ensureUnusedCapacity(allocator, 4);
-//
-//     var rows: std.ArrayList(Transaction.Row) = .empty;
-//     // todo: redo this, owner deinit (KSWA)
-//     // deinit through types.Transaction
-//
-//     try rows.ensureUnusedCapacity(allocator, 4);
-//
-//     var columns: std.ArrayList(Transaction.ColumnChange) = .empty;
-//     defer columns.deinit(allocator);
-//
-//     rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 1, .columns = columns, });
-//     rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 2, .columns = columns, });
-//     rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 3, .columns = columns, });
-//     rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 1, .columns = columns, });
-//
-//     audit_log.appendSliceAssumeCapacity(&[_]Transaction{
-//         .{
-//             .meta = .{
-//                 .event_time = Io.Timestamp.fromNanoseconds(53634634000),
-//                 .transaction_id = 10,
-//                 .user_id = try allocator.dupe(u8, "42"),
-//                 .ip_address = try allocator.dupe(u8, "192.168.1.50"),
-//             },
-//             .rows = rows,
-//         },
-//     });
-//
-//     try client.writeLog(audit_log.items);
-//     defer for (audit_log.items) |*item| item.deinit(allocator);
-// }
+test "writeLog" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const user_env_key = "USER";
+    const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
+    defer allocator.free(os_user);
+
+    var template = try phantom.ClickhouseTemplate.init(allocator, io, "./test/clickhouse/.clickhouse/servers/template", "/tmp/ergo");
+    defer template.deinit();
+
+    var instance = try template.spawn(.{ .log_level = .err });
+    defer instance.deinit();
+
+    var client = try Client.init(
+    allocator,
+    io,
+    "localhost",
+    instance.endpoint.port,
+    .off,
+    "default",
+    "clickhouse",
+    "audit_log",
+    "Ergo test",
+    os_user,
+    .{});
+    defer client.deinit();
+
+    var audit_log = std.ArrayList(Transaction).empty;
+    defer audit_log.deinit(allocator);
+    try audit_log.ensureUnusedCapacity(allocator, 4);
+
+    var rows: std.ArrayList(Transaction.Row) = .empty;
+    // todo: redo this, owner deinit (KSWA)
+    // deinit through types.Transaction
+
+    try rows.ensureUnusedCapacity(allocator, 4);
+
+    var columns: std.ArrayList(Transaction.ColumnChange) = .empty;
+    defer columns.deinit(allocator);
+
+    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 1, .columns = columns, });
+    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 2, .columns = columns, });
+    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 3, .columns = columns, });
+    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 1, .columns = columns, });
+
+    audit_log.appendSliceAssumeCapacity(&[_]Transaction{
+        .{
+            .meta = .{
+                .event_time = Io.Timestamp.fromNanoseconds(53634634000),
+                .transaction_id = 10,
+                .user_id = try allocator.dupe(u8, "42"),
+                .ip_address = try allocator.dupe(u8, "192.168.1.50"),
+            },
+            .rows = rows,
+        },
+    });
+    defer for (audit_log.items) |*item| item.deinit(allocator);
+
+    try client.writeLog(audit_log.items);
+}
 //
 // test "insertRow ensure correct insertion" {
 //     const allocator = std.testing.allocator;

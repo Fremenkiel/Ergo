@@ -37,8 +37,12 @@
             .hash = "translate_c-2.0.2-Q_BUWvBNBwBgPKQJPblip6M7AHNK_IPNPmyv4rSIQMQc",
         },
         .phantom = .{
-            .url = "https://github.com/Fremenkiel/phantom/archive/refs/tags/v1.0.0.tar.gz",
-            .hash = "phantom-1.0.0-89T4S0oPAQBuyT5XcoHij39vRc3ZQUOIBkPqHscxdcmU",
+            .url = "https://github.com/Fremenkiel/phantom/archive/refs/tags/v1.3.0.tar.gz",
+            .hash = "phantom-1.2.0-89T4S3ErAQD5d41BGcO0pRXoYWltMljslkkQn1xPkf1m",
+        },
+        .zity = .{
+            .url = "https://github.com/Fremenkiel/zity/archive/refs/tags/v1.1.0.tar.gz",
+            .hash = "zity-1.1.0-3SpbL-paAACsUJXBcIuRIQkG3JA23bSltYhPcISwSyEu",
         },
     },
     // Specifies the set of files and directories that are included in this package.

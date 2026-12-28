@@ -369,11 +369,19 @@ test "stream: connect to localhost" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
+    var template = try phantom.PostgresTcpTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp/ergo");
+    defer template.deinit();
+
+    var instance = try template.spawn(.{
+        .log_level = .err,
+    });
+    defer instance.deinit();
+
     var stream = try Stream.init(
     allocator,
     io,
     "localhost",
-    5432,
+    instance.endpoint.port,
     .off,
     .{});
     defer stream.deinit();
@@ -401,7 +409,7 @@ test "stream: connect to socket" {
     const buffer = try allocator.alloc(u8, 512);
     defer allocator.free(buffer);
 
-    var template = try phantom.PostgresTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp/ergo", );
+    var template = try phantom.PostgresUnixTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp/ergo");
     defer template.deinit();
 
     var instance = try template.spawn(.{
@@ -409,7 +417,7 @@ test "stream: connect to socket" {
     });
     defer instance.deinit();
 
-    const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.socket_path });
+    const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.endpoint.unix_path });
     defer allocator.free(socket);
 
     var stream = try Stream.init(
@@ -441,7 +449,7 @@ test "cancel stream while read" {
     const allocator = testing.allocator;
     const io = testing.io;
 
-    var template = try phantom.PostgresTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp/ergo", );
+    var template = try phantom.PostgresUnixTemplate.init(allocator, io, "./test/postgres/template.db", "/tmp/ergo");
     defer template.deinit();
 
     var instance = try template.spawn(.{
@@ -449,7 +457,7 @@ test "cancel stream while read" {
     });
     defer instance.deinit();
 
-    const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.socket_path });
+    const socket = try allocator.print("{s}/.s.PGSQL.5432", .{ instance.endpoint.unix_path });
     defer allocator.free(socket);
 
     var stream = try Stream.init(
