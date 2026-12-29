@@ -3,6 +3,7 @@ const mem = std.mem;
 
 const Io = std.Io;
 const Allocator = mem.Allocator;
+const ArrayList = std.ArrayList;
 
 pub const Transaction = @This();
 
@@ -79,12 +80,26 @@ pub const Meta = struct {
     }
 };
 
+pub const Action = enum(i8) {
+insert = 1,
+update = 2,
+delete = 3,
+};
+
 pub const Row = struct {
     table_name: []const u8,
-    action: i8,
+    action: Action,
     columns: std.ArrayList(ColumnChange),
 
     pub const Error = Allocator.Error;
+
+    pub fn init(allocator: Allocator, table_namespace: []const u8, table_name: []const u8, action: Action, changes: ArrayList(ColumnChange)) Row.Error!@This() {
+        return .{
+            .table_name = try allocator.print("{s}.{s}", .{table_namespace, table_name}),
+            .action = action,
+            .columns = changes,
+        };
+    }
 
     pub fn deinit(self: *@This(), allocator: Allocator) void {
         allocator.free(self.table_name);

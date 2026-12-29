@@ -16,12 +16,6 @@ SELECT/PERFORM pg_logical_emit_message(
 ### OBS
 No json parse func, string has to be this.
 
-## Credits
-Extension based on PgOutput
-
-https://github.com/karlseguin/pg.zig
-https://github.com/0xrinegade/clickhouse-zig
-
 ## Setup
 Flag sql setup, roles, table setup.
 
@@ -43,6 +37,9 @@ Then, as a non-root user, run:
 make setup-db
 # Homebrew, if the server binaries are not on PATH:
 make setup-db PG_BIN=/opt/homebrew/opt/postgresql@18/bin
+# Or set up only one database:
+make setup-clickhouse
+make setup-postgres PG_BIN=/opt/homebrew/opt/postgresql@18/bin
 ```
 
 This creates stopped Phantom templates in `test/postgres/template.db` and
@@ -56,7 +53,30 @@ must be installed. Use a matching server and `PG_CONFIG` version.
 
 Repeated runs leave completed templates unchanged. To apply configuration or
 schema changes, remove the corresponding template directory and rerun setup
-(only while no tests are using it). The old `test/template.db` is left untouched.
+(only while no tests are using it). Setup rejects older ClickHouse templates
+with working-directory-relative runtime paths. Rebuild those templates with:
+
+```sh
+# Only while no tests are using the ClickHouse template:
+rm -rf test/clickhouse/.clickhouse/servers/template
+make setup-clickhouse
+```
+
+ClickHouse initialization creates `audit_log` and `audit_log.entries` in the
+template root. Phantom supplies an absolute `--path` for each cloned instance.
+The configuration leaves auxiliary paths unset so ClickHouse places temporary
+files, user files and preprocessed configurations under that instance, not under
+the repository's working directory. Credentials come from the cloned `users.xml`;
+additional SQL-created users and roles use per-process memory storage and do not
+persist across server restarts. No shared disk-backed access directory is used.
+Do not hard-code
+the shared template path into the configuration: running tests must use clones.
+
+Run `make check-clickhouse-db` to verify schema loading and runtime-path isolation
+in two independent clones (requires Python 3 and ClickHouse, but not PostgreSQL).
+Existing repository-root `data/` and `preprocessed_configs/` files are legacy
+runtime artifacts; setup does not delete them. The old `test/template.db` is left
+untouched.
 These templates use local-only test credentials and must not be used in production.
 
 

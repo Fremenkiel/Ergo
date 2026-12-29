@@ -11,14 +11,16 @@
     <tcp_port>0</tcp_port>
     <max_connections>32</max_connections>
 
-    <path>./data/</path>
-    <tmp_path>./data/tmp/</tmp_path>
-    <user_files_path>./data/user_files/</user_files_path>
-    <format_schema_path>./data/format_schemas/</format_schema_path>
-    <user_scripts_path>./data/user_scripts/</user_scripts_path>
-
+    <!-- Phantom supplies the absolute instance data root on the command line.
+         Leave auxiliary paths unset so ClickHouse derives them from that root,
+         rather than resolving explicit relative paths against the working directory.
+         This also keeps preprocessed configurations inside the instance. -->
     <users_config>users.xml</users_config>
-    <access_control_path>./data/access/</access_control_path>
+    <!-- Test credentials come from the cloned users.xml. Additional SQL users
+         and roles are instance-local and ephemeral, not shared disk state. -->
+    <user_directories>
+        <memory/>
+    </user_directories>
 
     <default_database>default</default_database>
     <timezone>UTC</timezone>

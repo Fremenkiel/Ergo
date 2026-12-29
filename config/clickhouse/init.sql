@@ -1,4 +1,6 @@
-CREATE TABLE IF NOT EXISTS entries
+CREATE DATABASE IF NOT EXISTS audit_log;
+
+CREATE TABLE IF NOT EXISTS audit_log.entries
 (
     event_time DateTime64(3, 'UTC'),
     transaction_id UInt64,

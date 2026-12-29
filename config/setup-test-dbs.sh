@@ -3,11 +3,20 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 ROOT=$PWD
-PG_BIN=${PG_BIN:-$(dirname -- "$(command -v postgres)")}
-INITDB=${INITDB:-$PG_BIN/initdb}
-PG_CTL=${PG_CTL:-$PG_BIN/pg_ctl}
-PSQL=${PSQL:-$PG_BIN/psql}
-PG_CONFIG=${PG_CONFIG:-$PG_BIN/pg_config}
+TARGET=${1:-all}
+case "$TARGET" in
+    all|postgres|clickhouse) ;;
+    *) echo "Usage: $0 [all|postgres|clickhouse]" >&2; exit 1 ;;
+esac
+TOOLS=()
+if [[ $TARGET != clickhouse ]]; then
+    PG_BIN=${PG_BIN:-$(dirname -- "$(command -v postgres)")}
+    INITDB=${INITDB:-$PG_BIN/initdb}
+    PG_CTL=${PG_CTL:-$PG_BIN/pg_ctl}
+    PSQL=${PSQL:-$PG_BIN/psql}
+    PG_CONFIG=${PG_CONFIG:-$PG_BIN/pg_config}
+    TOOLS+=("$INITDB" "$PG_CTL" "$PSQL" "$PG_CONFIG")
+fi
 CLICKHOUSE=${CLICKHOUSE:-clickhouse}
 MAKE=${MAKE:-make}
 PG_TEMPLATE=$ROOT/test/postgres/template.db
@@ -17,7 +26,8 @@ if [[ $EUID -eq 0 ]]; then
     echo 'Run setup-db as a non-root user.' >&2
     exit 1
 fi
-for tool in "$INITDB" "$PG_CTL" "$PSQL" "$PG_CONFIG" "$CLICKHOUSE"; do
+if [[ $TARGET != postgres ]]; then TOOLS+=("$CLICKHOUSE"); fi
+for tool in "${TOOLS[@]}"; do
     command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
 mkdir -p test/postgres test/clickhouse/.clickhouse/servers
@@ -35,7 +45,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -f "$PG_TEMPLATE/.ergo-initialized" ]]; then
+if [[ $TARGET != clickhouse && ! -f "$PG_TEMPLATE/.ergo-initialized" ]]; then
     if [[ -e "$PG_TEMPLATE" ]]; then
         echo "Refusing to overwrite an incomplete template: $PG_TEMPLATE" >&2
         exit 1
@@ -68,18 +78,30 @@ if [[ ! -f "$PG_TEMPLATE/.ergo-initialized" ]]; then
     mv "$WORK/postgres" "$PG_TEMPLATE"
 fi
 
-if [[ ! -f "$CH_TEMPLATE/.ergo-initialized" ]]; then
+# Reject templates with the old working-directory-relative runtime paths.
+if [[ $TARGET != postgres && -f "$CH_TEMPLATE/.ergo-initialized" ]] &&
+    ! grep -qx 'clickhouse-instance-v3' "$CH_TEMPLATE/.ergo-initialized"; then
+    echo "Outdated ClickHouse template: $CH_TEMPLATE" >&2
+    echo 'While no tests are using it, remove this directory and rerun make setup-clickhouse.' >&2
+    exit 1
+fi
+if [[ $TARGET != postgres && ! -f "$CH_TEMPLATE/.ergo-initialized" ]]; then
     if [[ -e "$CH_TEMPLATE" ]]; then
         echo "Refusing to overwrite an incomplete template: $CH_TEMPLATE" >&2
         exit 1
     fi
     mkdir "$WORK/clickhouse"
     cp config/clickhouse/config.xml config/clickhouse/users.xml "$WORK/clickhouse/"
-    "$CLICKHOUSE" local --path "$WORK/clickhouse" --multiquery \
-        --query 'CREATE DATABASE IF NOT EXISTS audit_log'
-    "$CLICKHOUSE" local --path "$WORK/clickhouse" --database audit_log \
+    # Seed the server data root, matching Phantom's absolute --path.
+    # Do not bake WORK or template paths into config.xml: clones must relocate.
+    # Use one self-contained SQL file so the database is always created first.
+    "$CLICKHOUSE" local --path "$WORK/clickhouse" \
         --multiquery --queries-file "$ROOT/config/clickhouse/init.sql"
-    touch "$WORK/clickhouse/.ergo-initialized"
+    "$CLICKHOUSE" local --path "$WORK/clickhouse" \
+        --query 'SELECT * FROM audit_log.entries LIMIT 0'
+    printf 'clickhouse-instance-v3\n' > "$WORK/clickhouse/.ergo-initialized"
     mv "$WORK/clickhouse" "$CH_TEMPLATE"
 fi
-printf 'Test templates ready:\n  %s\n  %s\n' "$PG_TEMPLATE" "$CH_TEMPLATE"
+printf 'Test templates ready:\n'
+if [[ $TARGET != clickhouse ]]; then printf '  %s\n' "$PG_TEMPLATE"; fi
+if [[ $TARGET != postgres ]]; then printf '  %s\n' "$CH_TEMPLATE"; fi

@@ -139,9 +139,9 @@ pub fn deinit(c: *Client) void {
     c.allocator.destroy(c);
 }
 
-pub const ConnectError = Stream.InitError || protocol.ClientHello.Error || protocol.ServerInfo.Error;
+const ConnectError = Stream.InitError || protocol.ClientHello.Error || protocol.ServerInfo.Error;
 
-pub fn connect(c: *Client) ConnectError!void {
+fn connect(c: *Client) ConnectError!void {
     c.stream = try .init(c.allocator, c.io, c.host, c.port, c.tls, .{
         .keepalive = c.opts.keepalive,
         .keepalive_idle = c.opts.keepalive_idle,
@@ -358,7 +358,7 @@ pub fn insertRow(c: *Client, row: Transaction.Row, meta: Transaction.Meta) !void
         .{ .UInt64 = meta.transaction_id },
         .{ .String = meta.user_id},
         .{ .LowCardinality = row.table_name },
-        .{ .Enum8 = row.action },
+        .{ .Enum8 = @backingInt(row.action) },
         .{ .Map = primary_keys },
         .{ .Array = changed_columns.items },
         .{ .Map = old_values },
@@ -543,10 +543,10 @@ test "writeLog" {
     var columns: std.ArrayList(Transaction.ColumnChange) = .empty;
     defer columns.deinit(allocator);
 
-    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 1, .columns = columns, });
-    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 2, .columns = columns, });
-    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 3, .columns = columns, });
-    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = 1, .columns = columns, });
+    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = .insert, .columns = columns, });
+    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = .update, .columns = columns, });
+    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = .delete, .columns = columns, });
+    rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = .insert, .columns = columns, });
 
     audit_log.appendSliceAssumeCapacity(&[_]Transaction{
         .{
@@ -563,84 +563,122 @@ test "writeLog" {
 
     try client.writeLog(audit_log.items);
 }
-//
-// test "insertRow ensure correct insertion" {
-//     const allocator = std.testing.allocator;
-//     const io = std.testing.io;
-//
-//     const user_env_key = "USER";
-//     const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
-//     defer allocator.free(os_user);
-//
-//     var client = try Client.init(
-//     allocator,
-//     io,
-//     "localhost",
-//     9000,
-//     .off,
-//     "default",
-//     "clickhouse",
-//     "audit_log",
-//     "Ergo test",
-//     os_user,
-//     .{});
-//     defer client.deinit();
-//
-//     try client.connect();
-//
-//     var rows: std.ArrayList(Transaction.Row) = .empty;
-//     defer {
-//         for (rows.items) |*row| allocator.free(row.table_name);
-//         rows.deinit(allocator);
-//     }
-//
-//     var columns = [_]Transaction.ColumnChange{
-//             .{ .column_name = "address_line_1", .new_value = "1 Apple Park Way", .old_value = "Googleplex", .has_changes = true, .is_key = false },
-//             .{ .column_name = "postal_code", .new_value = "94043", .old_value = "95014", .has_changes = true, .is_key = false },
-//             .{ .column_name = "city", .new_value = "Cupertino", .old_value = "Mountain View", .has_changes = true, .is_key = false },
-//         };
-//
-//     // todo: finish this (KSWA)
-//     const row: Transaction.Row = .{
-//         .table_name = try allocator.dupe(u8, "test.addresses"),
-//         .action = 2,
-//         .columns = .fromOwnedSlice(&columns),
-//     };
-//
-//     const meta: Transaction.Meta = .{
-//             .event_time = Io.Timestamp.fromNanoseconds(10000),
-//             .transaction_id = 793,
-//             .user_id = try allocator.dupe(u8, "42"),
-//             .ip_address = try allocator.dupe(u8, "192.168.1.50"),
-//         };
-//
-//     defer {
-//         allocator.free(meta.user_id);
-//         allocator.free(meta.ip_address);
-//     }
-//
-//     var bulk: BulkInsert = .init(allocator);
-//     defer bulk.deinit();
-//
-//     client.startInsert() catch |err| {
-//         if (err == error.QueryFailed) {
-//             std.debug.print("Error: Query failed, {s}\n", .{client.err.?.message});
-//         }
-//         return err;
-//     };
-//
-//     try client.insertRow(row, meta);
-//     try client.flush();
-//
-//     client.endOfStream() catch |err| {
-//         std.debug.print("Error: Close failed, {}\n", .{err});
-//         if (client.err) |e| {
-//             std.debug.print("SERVER EXCEPTION: {s}\n", .{e.message});
-//         }
-//         return err;
-//     };
-//
-//     // todo: assert (KSWA)
-//     try testing.expect(false);
-// }
-//
+
+test "insertRow ensure correct insertion" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const user_env_key = "USER";
+    const os_user = try std.testing.environ.getAlloc(allocator, user_env_key);
+    defer allocator.free(os_user);
+
+    var template = try phantom.ClickhouseTemplate.init(allocator, io, "./test/clickhouse/.clickhouse/servers/template", "/tmp/ergo");
+    defer template.deinit();
+
+    var instance = try template.spawn(.{ .log_level = .err });
+    defer instance.deinit();
+
+    var client = try Client.init(
+    allocator,
+    io,
+    "localhost",
+    instance.endpoint.port,
+    .off,
+    "default",
+    "clickhouse",
+    "audit_log",
+    "Ergo test",
+    os_user,
+    .{});
+    defer client.deinit();
+
+    var rows: std.ArrayList(Transaction.Row) = .empty;
+    defer {
+        for (rows.items) |*row| allocator.free(row.table_name);
+        rows.deinit(allocator);
+    }
+
+    {
+        var columns = [_]Transaction.ColumnChange{
+            .{ .column_name = "id", .new_value = "1", .old_value = "1", .has_changes = false, .is_key = true },
+            .{ .column_name = "address_line_1", .new_value = "1 Apple Park Way", .old_value = "Googleplex", .has_changes = true, .is_key = false },
+            .{ .column_name = "postal_code", .new_value = "95014", .old_value = "94043", .has_changes = true, .is_key = false },
+            .{ .column_name = "city", .new_value = "Cupertino", .old_value = "Mountain View", .has_changes = true, .is_key = false },
+        };
+
+        // todo: finish this (KSWA)
+        const row: Transaction.Row = .{
+            .table_name = try allocator.dupe(u8, "public.addresses"),
+            .action = .update,
+            .columns = .fromOwnedSlice(&columns),
+        };
+
+        try rows.append(allocator, row);
+    }
+
+    {
+        var columns = [_]Transaction.ColumnChange{
+            .{ .column_name = "id", .new_value = null, .old_value = "1", .has_changes = true, .is_key = true },
+            .{ .column_name = "address_line_1", .new_value = null, .old_value = "1 Apple Park Way", .has_changes = true, .is_key = false },
+            .{ .column_name = "postal_code", .new_value = null, .old_value = "95014", .has_changes = true, .is_key = false },
+            .{ .column_name = "city", .new_value = null, .old_value = "Cupertino", .has_changes = true, .is_key = false },
+            .{ .column_name = "country", .new_value = null, .old_value = "US", .has_changes = true, .is_key = false },
+        };
+
+        const row: Transaction.Row = .{
+            .table_name = try allocator.dupe(u8, "public.addresses"),
+            .action = .delete,
+            .columns = .fromOwnedSlice(&columns),
+        };
+
+        try rows.append(allocator, row);
+    }
+
+    const meta: Transaction.Meta = .{
+            .event_time = Io.Timestamp.fromNanoseconds(10000),
+            .transaction_id = 793,
+            .user_id = try allocator.dupe(u8, "42"),
+            .ip_address = try allocator.dupe(u8, "192.168.1.50"),
+        };
+    defer {
+        allocator.free(meta.user_id);
+        allocator.free(meta.ip_address);
+    }
+
+    var transactions = [_]Transaction{
+        .{ .meta = meta, .rows = rows },
+    };
+
+    try client.writeLog(&transactions);
+
+    const port = try allocator.print("{d}", .{ instance.endpoint.port });
+    defer allocator.free(port);
+
+    var ch_assert_argv = [_][]const u8{ 
+        "clickhouse-client", 
+        "--host", "127.0.0.1",
+        "--port", port,
+        "--user", "default",
+        "--password", "clickhouse",
+        "--database", "audit_log",
+        "--query", "SELECT action, table_name, primary_keys, changed_columns, old_values, new_values, user_id, ip_address FROM entries ORDER BY primary_keys, action DESC" 
+    };
+    const ch_assert_result = try std.process.run(allocator, io, .{ 
+        .argv = &ch_assert_argv,
+    });
+    defer {
+        allocator.free(ch_assert_result.stdout);
+        allocator.free(ch_assert_result.stderr);
+    }
+
+    if (ch_assert_result.term != .exited or ch_assert_result.term.exited != 0 or ch_assert_result.stderr.len > 0) {
+        std.debug.print("Error: unable to select ch data: {s}\n", .{ch_assert_result.stderr});
+        return error.ChSelectError;
+    }
+
+    try testing.expectEqualStrings(
+        "DELETE\tpublic.addresses\t{'id':'1'}\t['id','address_line_1','postal_code','city','country']\t{'address_line_1':'1 Apple Park Way','city':'Cupertino','id':'1','country':'US','postal_code':'95014'}\t{}\t42\t192.168.1.50\n" ++
+        "UPDATE\tpublic.addresses\t{'id':'1'}\t['address_line_1','postal_code','city']\t{'address_line_1':'Googleplex','city':'Mountain View','postal_code':'94043'}\t{'address_line_1':'1 Apple Park Way','city':'Cupertino','postal_code':'95014'}\t42\t192.168.1.50\n",
+        ch_assert_result.stdout,
+    );
+}

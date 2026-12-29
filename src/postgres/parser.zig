@@ -133,11 +133,7 @@ pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
             if (p.registry.get(rel_id)) |table| {
                 const columns = try initContextColumns(p.allocator, table);
 
-                response.data = .{
-                    .table_name = try p.allocator.print("{s}.{s}", .{table.namespace, table.name}),
-                    .action = 1,
-                    .columns = try p.parseTupleData(&reader, columns, .Insert),
-                };
+                response.data = try .init(p.allocator, table.namespace, table.name, .insert, try p.parseTupleData(&reader, columns, .Insert));
             } else {
                 std.log.err("Received insert for unknown relation ID {d}\n", .{rel_id});
             }
@@ -150,6 +146,7 @@ pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
 
             if (p.registry.get(rel_id)) |table| {
                 var columns = try initContextColumns(p.allocator, table);
+
                 if (tuple_type == 'O' or tuple_type == 'K') {
                     columns = try p.parseTupleData(&reader, columns, .UpdateOld);
 
@@ -157,11 +154,7 @@ pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
                 }
 
                 if (tuple_type == 'N') {
-                    response.data = .{
-                        .table_name = try std.fmt.allocPrint(p.allocator, "{s}.{s}", .{table.namespace, table.name}),
-                        .action = 2,
-                        .columns = try p.parseTupleData(&reader, columns, .UpdateNew),
-                    };
+                    response.data = try .init(p.allocator, table.namespace, table.name, .update, try p.parseTupleData(&reader, columns, .UpdateNew));
                 } else {
                     std.debug.print("Error: Expected 'N', got '{c}'\n", .{tuple_type});
                 }
@@ -179,11 +172,7 @@ pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
             if (p.registry.get(rel_id)) |table| {
                 const columns = try initContextColumns(p.allocator, table);
                 if (tuple_type == 'O' or tuple_type == 'K') {
-                    response.data = .{
-                        .table_name = try p.allocator.print("{s}.{s}", .{table.namespace, table.name}),
-                        .action = 3,
-                        .columns = try p.parseTupleData(&reader, columns, .Delete),
-                    };
+                    response.data = try .init(p.allocator, table.namespace, table.name, .delete, try p.parseTupleData(&reader, columns, .Delete));
                 } else {
                     std.debug.print("Error: Expected 'O' or 'K', got '{c}'\n", .{tuple_type});
                 }
@@ -275,6 +264,7 @@ ColumnMismatch,
 UnknownTupleFormat
 } || Io.Reader.Error || Allocator.Error;
 
+// todo: consolidate with row action (KSWA)
 fn parseTupleData(p: *@This(), reader: *Io.Reader, columns: std.ArrayList(Transaction.ColumnChange), action: Action) TupleDataError!std.ArrayList(Transaction.ColumnChange) {
     const num_columns = try reader.takeInt(u16, .big);
 
@@ -568,7 +558,7 @@ test "parsePgOutput: maps INSERT correctly" {
     }
 
     try testing.expectEqual(true, result != null);
-    try testing.expectEqual(1, result.?.data.?.action);
+    try testing.expectEqual(.insert, result.?.data.?.action);
     try testing.expectEqualStrings("public.addresses", result.?.data.?.table_name);
 
     try testing.expectEqual(6, result.?.data.?.columns.items.len);
@@ -644,7 +634,7 @@ test "parsePgOutput: maps UPDATE correctly" {
     }
 
     try testing.expectEqual(true, result != null);
-    try testing.expectEqual(2, result.?.data.?.action);
+    try testing.expectEqual(.update, result.?.data.?.action);
     try testing.expectEqualStrings("public.addresses", result.?.data.?.table_name);
 
     try testing.expectEqual(6, result.?.data.?.columns.items.len);
@@ -716,7 +706,7 @@ test "parsePgOutput: maps DELETE correctly" {
     }
 
     try testing.expectEqual(true, result != null);
-    try testing.expectEqual(3, result.?.data.?.action);
+    try testing.expectEqual(.delete, result.?.data.?.action);
     try testing.expectEqualStrings("public.addresses", result.?.data.?.table_name);
 
     try testing.expectEqual(6, result.?.data.?.columns.items.len);
