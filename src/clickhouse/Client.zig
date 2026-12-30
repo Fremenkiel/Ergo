@@ -200,33 +200,35 @@ pub fn disconnect(c: *Client) void {
     c.writer = undefined;
 }
 
-pub const TakeBlockError = Reader.Error || EnsureStreamError;
+pub const WriteLogError = StartInsertError || InsertRowError || FlushError;
 
-pub fn takeBlock(c: *Client) TakeBlockError!void {
-    try c.ensureStream();
+pub fn writeLog(c: *Client, transactions: []Transaction) WriteLogError!void {
+    defer c.bulk_insert.reset();
 
-    if (c.revision >= 50264) {
-        // table_name
-        _ = try c.reader.takeString();
-    }
-
-    while (true) {
-        const field_num = try c.reader.takeVarInt();
-        if (field_num == 0) break;
-        if (field_num == 1) {
-            _ = try c.reader.takeByte(); // is_overflows
-        } else if (field_num == 2) {
-            _ = try c.reader.takeInt(i32, .little); // bucket_num
+    c.startInsert() catch |err| {
+        if (err == StartInsertError.QueryFailed) {
+            if (c.err) |e| e.log();
         }
-    }
+        return err;
+    };
 
-    const num_columns = try c.reader.takeVarInt();
-    _ = try c.reader.takeVarInt(); 
+    for (transactions) |transaction| for (transaction.rows.items) |row| {
+            try c.insertRow(row, transaction.meta);
+    };
 
-    for (0..num_columns) |_| {
-        _ = try c.reader.takeString();
-        _ = try c.reader.takeString();
-    }
+    // Flush any remaining rows
+    try c.flushBulk();
+
+    const empty_body = try Block.serialize(c.allocator, &.{}, 0);
+    defer c.allocator.free(empty_body);
+
+    try c.writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
+    try c.writer.writeString("");
+    try Block.writeBody(c.allocator, &c.writer, empty_body, .LZ4);
+
+    try c.flush();
+
+    try c.processQueryResponse();
 }
 
 pub const StartInsertError = error{
@@ -264,45 +266,12 @@ pub fn startInsert(c: *Client) StartInsertError!void {
 
     try c.writer.writeString(START_INSERT_SQL);
 
-    const body = try Block.serializeEmpty(c.allocator);
+    const body = try Block.serialize(c.allocator, &.{}, 0);
     defer c.allocator.free(body);
 
     try c.writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
     try c.writer.writeString(""); // table name, outside compression
     try Block.writeBody(c.allocator, &c.writer, body, .LZ4);
-
-    try c.flush();
-
-    try c.processQueryResponse();
-}
-
-pub const WriteLogError = StartInsertError || InsertRowError || FlushError;
-
-pub fn writeLog(c: *Client, transactions: []Transaction) WriteLogError!void {
-    defer c.bulk_insert.reset();
-
-    c.startInsert() catch |err| {
-        if (err == StartInsertError.QueryFailed) {
-            if (c.err) |e| e.log();
-        }
-        return err;
-    };
-
-    for (transactions) |transaction| {
-        for (transaction.rows.items) |row| {
-            try c.insertRow(row, transaction.meta);
-        }
-    }
-
-    // Flush any remaining rows
-    try c.flushBulk();
-
-    const empty_body = try Block.serializeEmpty(c.allocator);
-    defer c.allocator.free(empty_body);
-
-    try c.writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
-    try c.writer.writeString("");
-    try Block.writeBody(c.allocator, &c.writer, empty_body, .LZ4);
 
     try c.flush();
 
@@ -490,7 +459,7 @@ test "startInsert ensure correct query info" {
 
     try client.startInsert();
 
-    const empty_body = try Block.serializeEmpty(allocator);
+    const empty_body = try Block.serialize(allocator, &.{}, 0);
     defer allocator.free(empty_body);
 
     try client.writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
@@ -634,6 +603,24 @@ test "insertRow ensure correct insertion" {
         try rows.append(allocator, row);
     }
 
+    {
+        var columns = [_]Transaction.ColumnChange{
+            .{ .column_name = "id", .new_value = "1", .old_value = null, .has_changes = true, .is_key = true },
+            .{ .column_name = "address_line_1", .new_value = "1 Apple Park Way", .old_value = null, .has_changes = true, .is_key = false },
+            .{ .column_name = "postal_code", .new_value = "95014", .old_value = null, .has_changes = true, .is_key = false },
+            .{ .column_name = "city", .new_value = "Cupertino", .old_value = null, .has_changes = true, .is_key = false },
+            .{ .column_name = "country", .new_value = "US", .old_value = null, .has_changes = true, .is_key = false },
+        };
+
+        const row: Transaction.Row = .{
+            .table_name = try allocator.dupe(u8, "public.locations"),
+            .action = .insert,
+            .columns = .fromOwnedSlice(&columns),
+        };
+
+        try rows.append(allocator, row);
+    }
+
     const meta: Transaction.Meta = .{
             .event_time = Io.Timestamp.fromNanoseconds(10000),
             .transaction_id = 793,
@@ -678,7 +665,8 @@ test "insertRow ensure correct insertion" {
 
     try testing.expectEqualStrings(
         "DELETE\tpublic.addresses\t{'id':'1'}\t['id','address_line_1','postal_code','city','country']\t{'address_line_1':'1 Apple Park Way','city':'Cupertino','id':'1','country':'US','postal_code':'95014'}\t{}\t42\t192.168.1.50\n" ++
-        "UPDATE\tpublic.addresses\t{'id':'1'}\t['address_line_1','postal_code','city']\t{'address_line_1':'Googleplex','city':'Mountain View','postal_code':'94043'}\t{'address_line_1':'1 Apple Park Way','city':'Cupertino','postal_code':'95014'}\t42\t192.168.1.50\n",
+        "UPDATE\tpublic.addresses\t{'id':'1'}\t['address_line_1','postal_code','city']\t{'address_line_1':'Googleplex','city':'Mountain View','postal_code':'94043'}\t{'address_line_1':'1 Apple Park Way','city':'Cupertino','postal_code':'95014'}\t42\t192.168.1.50\n" ++
+        "INSERT\tpublic.locations\t{'id':'1'}\t['id','address_line_1','postal_code','city','country']\t{}\t{'address_line_1':'1 Apple Park Way','city':'Cupertino','id':'1','country':'US','postal_code':'95014'}\t42\t192.168.1.50\n",
         ch_assert_result.stdout,
     );
 }

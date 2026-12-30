@@ -15,13 +15,16 @@ const Column = @import("Column.zig");
 const CompressedData = @import("CompressedData.zig");
 const Writer = @import("Writer.zig");
 
+const batch_size: usize = 1000;
+
 pub const BulkInsert = @This();
 
 allocator: Allocator,
-table: []const u8,
-columns: [10]Column,
-batch_size: usize,
+
+columns: [10]Column = Column.schema,
+
 row_count: usize,
+
 compression_method: CompressedData.CompressionMethod,
 
 pub fn init(
@@ -29,37 +32,16 @@ allocator: Allocator
     ) BulkInsert {
     return .{
         .allocator = allocator,
-        .table = "entries",
-        .batch_size = 1000,
         .row_count = 0,
         .compression_method = .LZ4,
-        .columns = .{
-            .init(allocator, "event_time", "DateTime64", .DateTime64),
-            .init(allocator, "transaction_id", "UInt64", .UInt64),
-            .init(allocator, "user_id", "String", .String),
-            .init(allocator, "table_name", "LowCardinality(String)", .LowCardinality),
-            .init(allocator, "action", "Enum8('INSERT' = 1, 'UPDATE' = 2, 'DELETE' = 3)", .Enum8),
-            .init(allocator, "primary_keys", "Map(String, String)", .Map),
-            .init(allocator, "changed_columns", "Array(String)", .Array),
-            .init(allocator, "old_values", "Map(String, String)", .Map),
-            .init(allocator, "new_values", "Map(String, String)", .Map),
-            .init(allocator, "ip_address", "IPv4", .IPv4),
-        },
     };
 }
 
 pub fn deinit(b: *BulkInsert) void {
     for (&b.columns) |*column| {
-        column.data.clearRetainingCapacity();
         column.data.deinit(b.allocator);
-
-        column.lc_keys.clearRetainingCapacity();
-        column.lc_keys.deinit();
-
-        column.map_keys.clearRetainingCapacity();
+        column.lc_keys.deinit(b.allocator);
         column.map_keys.deinit(b.allocator);
-
-        column.array_offset.clearRetainingCapacity();
         column.array_offset.deinit(b.allocator);
     }
 }
@@ -76,10 +58,10 @@ pub fn addRow(b: *BulkInsert, values: []const Value) AddRowError!bool {
     }
 
     b.row_count += 1;
-    return b.row_count >= b.batch_size;
+    return b.row_count >= batch_size;
 }
 
-pub const FlushError = SerializeError || CompressedData.Error;
+pub const FlushError = Block.Error || CompressedData.Error;
 
 pub fn flush(b: *BulkInsert, writer: *Writer) FlushError!void {
     if (b.row_count == 0) return;
@@ -87,7 +69,7 @@ pub fn flush(b: *BulkInsert, writer: *Writer) FlushError!void {
     try writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
     try writer.writeString("");
 
-    const serialized_data = try b.serialize();
+    const serialized_data = try Block.serialize(b.allocator, &b.columns, b.row_count);
     defer b.allocator.free(serialized_data);
 
     try Block.writeBody(b.allocator, writer, serialized_data, .LZ4);
@@ -97,101 +79,81 @@ pub fn flush(b: *BulkInsert, writer: *Writer) FlushError!void {
     b.reset();
 }
 
-pub const SerializeError = Writer.Error || Allocator.Error;
-
-pub fn serialize(b: *BulkInsert) SerializeError![]u8 {
-    var arr = ArrayList(u8).empty;
-    var aw = Io.Writer.Allocating.fromArrayList(b.allocator, &arr);
-    defer aw.deinit();
-
-    var writer = Writer.init(&aw.writer);
-
-    if (b.row_count > 0) {
-        try Block.writeInfo(&writer);
-
-        // 2. Columns and rows
-        try writer.writeVarInt(b.columns.len); // columns
-        try writer.writeVarInt(b.row_count); // rows
-
-        // 3. For each column
-        for (b.columns) |col| {
-            try writer.writeString(col.name);
-            try writer.writeString(col.type_name);
-
-            switch (col.type) {
-                .LowCardinality => {
-                    try writer.writeInt(u64, 1, .little);
-                    try writer.writeInt(u64, @intCast(0x0601), .little);
-                    try writer.writeInt(u64, col.key_count, .little);
-                    var it = col.lc_keys.keyIterator();
-                    while (it.next()) |key_ptr| {
-                        try writer.writeString(key_ptr.*);
-                    }
-                    try writer.writeInt(u64, b.row_count, .little);
-                },
-                .Array => {
-                    try writer.writeAll(col.array_offset.items);
-                },
-                .Map => {
-                    try writer.writeAll(col.array_offset.items);
-                    try writer.writeAll(col.map_keys.items);
-                },
-                else => {}
-            }
-            try writer.writeAll(col.data.items);
-        }
-    }
-
-    // try protocol.EmptyBlock.Write(&writer);
-
-    var final_arr = aw.toArrayList();
-    return final_arr.toOwnedSlice(b.allocator);
-}
-
-pub const AddValueError = WriteVarIntToListError || ParseIp4ToBytesError;
+pub const AddValueError = WriteVarIntToListError || ParseIp4ToBytesError || Io.Writer.Error;
 
 fn addValue(b: *BulkInsert, column: *Column, value: Value) AddValueError!void {
-    var buf: [8]u8 = undefined;
+    // Recursive element writes must retain access to column.data.
+    if (value == .Array) {
+        var offset_writer = Io.Writer.Allocating.fromArrayList(
+            b.allocator,
+            &column.array_offset,
+        );
+        defer column.array_offset = offset_writer.toArrayList();
+
+        column.offset_count += value.Array.len;
+        try offset_writer.writer.writeInt(u64, column.offset_count, .little);
+
+        try b.addArray(column, value.Array);
+        return;
+    }
+
+    var data_writer = Io.Writer.Allocating.fromArrayList(
+    b.allocator,
+    &column.data,
+    );
+    defer column.data = data_writer.toArrayList();
+
     switch (value) {
-        .UInt64 => |v| { std.mem.writeInt(u64, &buf[0..8].*, v, .little); try column.data.appendSlice(b.allocator, buf[0..8]); },
+        .UInt64 => |v| try data_writer.writer.writeInt(u64, v, .little),
         .String => |v| {
-            try b.writeVarIntToList(&column.data, v.len);
-            try column.data.appendSlice(b.allocator, v);
+                try data_writer.writer.writeUleb128(v.len);
+                try data_writer.writer.writeAll(v);
         },
         .LowCardinality => |v| { 
-            const res = try column.lc_keys.getOrPut(v);
+            const res = try column.lc_keys.getOrPut(b.allocator, v);
 
-            if (!res.found_existing) { res.value_ptr.* = column.key_count; column.key_count += 1; }
-            std.mem.writeInt(u16, &buf[0..2].*, res.value_ptr.*, .little);
-            try column.data.appendSlice(b.allocator, buf[0..2]);
+            if (!res.found_existing) res.value_ptr.* = @as(u16, @truncate(column.lc_keys.count()));
+
+            try data_writer.writer.writeInt(u16, res.value_ptr.*, .little);
         },
-        .DateTime64 => |v| { std.mem.writeInt(i64, &buf[0..8].*, @intCast(v), .little); try column.data.appendSlice(b.allocator, buf[0..8]); },
-        .Enum8 => |v| { std.mem.writeInt(i8, &buf[0..1].*, v, .little); try column.data.appendSlice(b.allocator, buf[0..1]); },
-        .Array => |v| {
-            column.offset_count += v.len;
-            std.mem.writeInt(u64, &buf[0..8].*, column.offset_count, .little);
-            try column.array_offset.appendSlice(b.allocator, buf[0..8]);
-            try b.addArray(column, v);
-        },
+        .DateTime64 => |v| try data_writer.writer.writeInt(i64, @intCast(v), .little),
+        .Enum8 => |v| try data_writer.writer.writeInt(i8, v, .little),
+        .Array => unreachable, // Handled before taking ownership of column.data.
         .Map => |v| {
+            var map_keys_writer = Io.Writer.Allocating.fromArrayList(
+            b.allocator,
+            &column.map_keys,
+            );
+            defer column.map_keys = map_keys_writer.toArrayList();
+
             var it = v.keyIterator();
             while (it.next()) |key_ptr| {
-                try b.writeVarIntToList(&column.map_keys, key_ptr.*.len);
-                try column.map_keys.appendSlice(b.allocator, key_ptr.*);
+                try map_keys_writer.writer.writeUleb128(key_ptr.*.len);
+                try map_keys_writer.writer.writeAll(key_ptr.*);
 
-                const res = v.get(key_ptr.*);
+                // try b.writeVarIntToList(&column.map_keys, key_ptr.*.len);
+                // try column.map_keys.appendSlice(b.allocator, key_ptr.*);
 
-                try b.writeVarIntToList(&column.data, res.?.len);
-                try column.data.appendSlice(b.allocator, res.?);
+                const res = v.get(key_ptr.*) orelse unreachable;
+
+                try data_writer.writer.writeUleb128(res.len);
+                try data_writer.writer.writeAll(res);
+                // try b.writeVarIntToList(&column.data, res.?.len);
+                // try column.data.appendSlice(b.allocator, res.?);
 
                 column.offset_count += 1;
             }
-            std.mem.writeInt(u64, &buf[0..8].*, column.offset_count, .little);
-            try column.array_offset.appendSlice(b.allocator, buf[0..8]);
+            var offset_writer = Io.Writer.Allocating.fromArrayList(
+                b.allocator,
+                &column.array_offset,
+            );
+            defer column.array_offset = offset_writer.toArrayList();
+
+            try offset_writer.writer.writeInt(u64, column.offset_count, .little);
         },
         .IPv4 => |v| {
             const ip_bytes = try parseIp4ToBytes(v);
-            try column.data.appendSlice(b.allocator, &ip_bytes);
+            try data_writer.writer.writeAll(&ip_bytes);
         }
     }
 }
@@ -223,6 +185,9 @@ fn addArray(b: *BulkInsert, column: *Column, values: []const Value) AddArrayErro
 pub fn reset(b: *BulkInsert) void {
     for (&b.columns) |*column| {
         column.data.clearRetainingCapacity();
+        column.array_offset.clearRetainingCapacity();
+        column.map_keys.clearRetainingCapacity();
+        column.offset_count = 0;
     }
     b.row_count = 0;
 }
