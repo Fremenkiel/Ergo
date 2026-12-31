@@ -57,8 +57,9 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "deps",
+        "LICENSE",
         // For example...
-        //"LICENSE",
         //"README.md",
     },
 }

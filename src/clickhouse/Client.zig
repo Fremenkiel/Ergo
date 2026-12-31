@@ -15,10 +15,8 @@ const ssl = @import("ssl");
 
 const TLS = ssl.TLS;
 
-const packet = @import("packet.zig");
 const protocol = @import("protocol.zig");
 
-const Block = @import("Block.zig");
 const Column = @import("Column.zig");
 const CompressedData = @import("CompressedData.zig");
 const BulkInsert = @import("BulkInsert.zig");
@@ -157,7 +155,7 @@ fn connect(c: *Client) ConnectError!void {
     c.writer = .init(&c.stream_writer.interface);
 
     try protocol.ClientHello.write(&c.writer, c.username, c.password, c.database, c.application_name);
-    c.server_info = try protocol.ServerInfo.read(c.allocator, &c.reader);
+    c.server_info = try protocol.ServerInfo.take(c.allocator, &c.reader);
     c.revision = @min(protocol.PROTOCOL_VERSION, c.server_info.?.revision);
 }
 
@@ -219,12 +217,13 @@ pub fn writeLog(c: *Client, transactions: []Transaction) WriteLogError!void {
     // Flush any remaining rows
     try c.flushBulk();
 
-    const empty_body = try Block.serialize(c.allocator, &.{}, 0);
-    defer c.allocator.free(empty_body);
+    var data = try protocol.Data.serialize(c.allocator, &.{}, 0);
+    defer data.deinit(c.allocator);
 
-    try c.writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
+    try c.writer.writeVarInt(@backingInt(protocol.ClientPacket.Data));
     try c.writer.writeString("");
-    try Block.writeBody(c.allocator, &c.writer, empty_body, .LZ4);
+
+    try data.write(c.allocator, &c.writer, .LZ4);
 
     try c.flush();
 
@@ -233,7 +232,7 @@ pub fn writeLog(c: *Client, transactions: []Transaction) WriteLogError!void {
 
 pub const StartInsertError = error{
 QueryFailed
-} || Allocator.Error || Reader.Error || Writer.Error || ServerError.Error || EnsureStreamError || FlushError;
+} || Allocator.Error || Reader.Error || Writer.Error || ServerError.Error || EnsureStreamError || FlushError || protocol.Data.WriteError;
 
 pub fn startInsert(c: *Client) StartInsertError!void {
     try c.ensureStream();
@@ -245,7 +244,7 @@ pub fn startInsert(c: *Client) StartInsertError!void {
     const query_id = try c.allocator.print("ergo_bulk_{d}", .{timestamp});
     defer c.allocator.free(query_id);
 
-    try c.writer.writeVarInt(@backingInt(packet.ClientPacket.Query));
+    try c.writer.writeVarInt(@backingInt(protocol.ClientPacket.Query));
     try c.writer.writeString(query_id);
 
     try protocol.ClientInfo.write(
@@ -266,12 +265,13 @@ pub fn startInsert(c: *Client) StartInsertError!void {
 
     try c.writer.writeString(START_INSERT_SQL);
 
-    const body = try Block.serialize(c.allocator, &.{}, 0);
-    defer c.allocator.free(body);
+    var data = try protocol.Data.serialize(c.allocator, &.{}, 0);
+    defer data.deinit(c.allocator);
 
-    try c.writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
+    try c.writer.writeVarInt(@backingInt(protocol.ClientPacket.Data));
     try c.writer.writeString(""); // table name, outside compression
-    try Block.writeBody(c.allocator, &c.writer, body, .LZ4);
+    
+    try data.write(c.allocator, &c.writer, .LZ4);
 
     try c.flush();
 
@@ -366,7 +366,7 @@ pub fn flushBulk(c: *Client) FlushError!void {
 
 pub const ProcessQueryResponseError = error{
 QueryFailed
-} || Reader.Error || EnsureStreamError || packet.Data.Error || packet.Progress.Error || packet.TableColumns.Error || packet.Log.Error || packet.Exception.Error || packet.ProfileInfo.Error || packet.ProfileEvents.Error;
+} || Reader.Error || EnsureStreamError || protocol.Data.TakeError || protocol.Progress.Error || protocol.TableColumns.Error || protocol.Log.Error || protocol.Exception.Error || protocol.ProfileInfo.Error || protocol.ProfileEvents.Error;
 
 pub fn processQueryResponse(c: *Client) ProcessQueryResponseError!void {
     try c.ensureStream();
@@ -374,22 +374,22 @@ pub fn processQueryResponse(c: *Client) ProcessQueryResponseError!void {
     while (true) {
         const packet_type = try c.reader.takeVarInt();
 
-        switch (@as(packet.ServerPacket, @fromBackingInt(packet_type))) {
+        switch (@as(protocol.ServerPacket, @fromBackingInt(packet_type))) {
             .Data => {
-                try packet.Data.take(&c.reader, c.revision);
+                try protocol.Data.discard(&c.reader, c.revision);
                 return;
             },
-            .Progress => try packet.Progress.take(&c.reader),
-            .TableColumns => try packet.TableColumns.take(&c.reader),
-            .Log => try packet.Log.take(&c.reader),
+            .Progress => try protocol.Progress.discard(&c.reader),
+            .TableColumns => try protocol.TableColumns.discard(&c.reader),
+            .Log => try protocol.Log.discard(&c.reader),
             .EndOfStream => return,
             .Exception => {
-                c.err = try packet.Exception.read(c.allocator, &c.reader);
+                c.err = try protocol.Exception.take(c.allocator, &c.reader);
 
                 return ProcessQueryResponseError.QueryFailed;
             },
-            .ProfileInfo => try packet.ProfileInfo.take(&c.reader, c.revision),
-            .ProfileEvents => try packet.ProfileEvents.take(&c.reader, c.revision),
+            .ProfileInfo => try protocol.ProfileInfo.discard(&c.reader, c.revision),
+            .ProfileEvents => try protocol.ProfileEvents.discard(&c.reader, c.revision),
             else => {},
         }
     }
@@ -459,12 +459,13 @@ test "startInsert ensure correct query info" {
 
     try client.startInsert();
 
-    const empty_body = try Block.serialize(allocator, &.{}, 0);
-    defer allocator.free(empty_body);
+    var data = try protocol.Data.serialize(allocator, &.{}, 0);
+    defer data.deinit(allocator);
 
-    try client.writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
+    try client.writer.writeVarInt(@backingInt(protocol.ClientPacket.Data));
     try client.writer.writeString("");
-    try Block.writeBody(allocator, &client.writer, empty_body, .LZ4);
+
+    try data.write(allocator, &client.writer, .LZ4);
 
     try client.flush();
 

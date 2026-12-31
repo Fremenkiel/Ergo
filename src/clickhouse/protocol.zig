@@ -3,21 +3,64 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
-const Allocator = mem.Allocator;
 const posix = std.posix;
 
-const packet = @import("packet.zig");
+const Allocator = mem.Allocator;
+const ArrayList = std.ArrayList;
 
+const assert = std.debug.assert;
+
+const zity = @import("zity");
+const protocol = @import("protocol.zig");
+
+const CompressedData = @import("CompressedData.zig");
+const Column = @import("Column.zig");
 const Reader = @import("Reader.zig");
 const Writer = @import("Writer.zig");
 const ServerError = @import("ServerError.zig");
-const ServerPacket = packet.ServerPacket;
 
 pub const CLIENT_VERSION_MAJOR: u64 = 1;
 pub const CLIENT_VERSION_MINOR: u64 = 0;
 pub const CLIENT_VERSION_PATCH: u64 = 0;
 
 pub const PROTOCOL_VERSION: u64 = 54449;
+
+pub const ServerPacket = enum(u64) {
+    Hello = 0,
+    Data = 1,
+    Exception = 2,
+    Progress = 3,
+    Pong = 4,
+    EndOfStream = 5,
+    ProfileInfo = 6,
+    Totals = 7,
+    Extremes = 8,
+    TablesStatusResponse = 9,
+    Log = 10,
+    TableColumns = 11,
+    PartUUIDs = 12,
+    ReadTaskRequest = 13,
+    ProfileEvents = 14,
+    MergeTreeAllRangesAnnouncement = 15,
+    MergeTreeReadTaskRequest = 16,
+};
+
+pub const ClientPacket = enum(u64) {
+    Hello = 0,
+    Query = 1,
+    Data = 2,
+    Cancel = 3,
+    Ping = 4,
+    TablesStatusRequest = 5,
+    KeepAlive = 6,
+    Scalar = 7,
+    IgnoredPartUUIDs = 8,
+    ReadTaskResponse = 9,
+    MergeTreeReadTaskResponse = 10,
+    SSHChallengeRequest = 11,
+    SSHChallengeResponse = 12,
+    QueryPlan = 13,
+};
 
 pub const ClientHello = struct {
     pub const Error = Writer.Error;
@@ -29,7 +72,7 @@ pub const ClientHello = struct {
         database: []const u8,
         application_name: []const u8,
     ) Error!void {
-        try writer.writeVarInt(@backingInt(packet.ClientPacket.Hello));
+        try writer.writeVarInt(@backingInt(protocol.ClientPacket.Hello));
 
         try writer.writeString(application_name);
         try writer.writeVarInt(CLIENT_VERSION_MAJOR);
@@ -99,13 +142,13 @@ pub const ServerInfo = struct {
     InvalidServerPacket,
     } || Reader.Error || Allocator.Error;
 
-    pub fn read(allocator: Allocator, reader: *Reader) Error!@This() {
+    pub fn take(allocator: Allocator, reader: *Reader) Error!@This() {
         const server_packet = try reader.takeVarInt();
 
         switch (@as(ServerPacket, @fromBackingInt(server_packet))) {
             .Hello => {},
             .Exception => {
-                const err = try packet.Exception.read(allocator, reader);
+                const err = try protocol.Exception.take(allocator, reader);
                 defer allocator.destroy(err);
 
                 err.log();
@@ -145,18 +188,316 @@ pub const ServerInfo = struct {
     }
 };
 
-pub const EmptyBlock = struct {
-    pub const Error = Writer.Error;
+pub const Data = struct {
+    body: []const u8,
 
-    pub fn Write(writer: *Writer) Error!void {
+    pub fn deinit(self: *@This(), allocator: Allocator) void {
+        allocator.free(self.body);
+    }
+
+    pub const SerializeError = Writer.Error || Allocator.Error;
+
+    pub fn serialize(allocator: Allocator, columns: []const Column, row_count: usize) SerializeError!@This() {
+        var arr = ArrayList(u8).empty;
+        var aw = Io.Writer.Allocating.fromArrayList(allocator, &arr);
+        defer aw.deinit();
+
+        var writer = Writer.init(&aw.writer);
+
         try writer.writeVarInt(1); // field: is_overflows
-        try writer.writeInt(u8, 0, .little); // is_overflows
+        try writer.writeInt(u8, 0, .little);
         try writer.writeVarInt(2); // field: bucket_num
-        try writer.writeInt(i32, -1, .little); // bucket_num
-        try writer.writeVarInt(0); // END
+        try writer.writeInt(i32, -1, .little);
+        try writer.writeVarInt(0); // end of BlockInfo
 
-        try writer.writeVarInt(0); // columns = 0
-        try writer.writeVarInt(0); // rows = 0
+        if (row_count == 0) {
+            // 2. Columns and rows
+            try writer.writeVarInt(0); // num_columns = 0
+            try writer.writeVarInt(0); // num_rows = 0
+        } 
+        else {
+            // 2. Columns and rows
+            try writer.writeVarInt(columns.len); // columns
+            try writer.writeVarInt(row_count); // rows
+
+            // 3. For each column
+            for (columns) |col| {
+                try writer.writeString(col.name);
+                try writer.writeString(col.type_name);
+
+                switch (col.type) {
+                    .LowCardinality => {
+                        try writer.writeInt(u64, 1, .little);
+                        try writer.writeInt(u64, @intCast(0x0601), .little);
+
+                        try writer.writeInt(u64, col.lc_keys.count() + 1, .little);
+                        try writer.writeString("");
+
+                        for (col.lc_keys.keys()) |key| {
+                            try writer.writeString(key);
+                        }
+
+                        try writer.writeInt(u64, row_count, .little);
+                    },
+                    .Array => {
+                        try writer.writeAll(col.array_offset.items);
+                    },
+                    .Map => {
+                        try writer.writeAll(col.array_offset.items);
+                        try writer.writeAll(col.map_keys.items);
+                    },
+                    else => {}
+                }
+                try writer.writeAll(col.data.items);
+            }
+        }
+
+        return .{
+            .body = try aw.toOwnedSlice()
+        };
+    }
+
+    pub const WriteError = Allocator.Error || Writer.Error || CompressedData.CompressError;
+
+    pub fn write(self: @This(), allocator: Allocator, writer: *Writer, compression_method: CompressedData.CompressionMethod) WriteError!void {
+        switch (compression_method) {
+            .None => try writer.writeAll(self.body),
+            .LZ4, .ZSTD => {
+                var compressed = try CompressedData.compress(
+                allocator,
+                self.body,
+                compression_method,
+            );
+                defer compressed.deinit(allocator);
+
+                const message = try allocator.alloc(u8, 9 + compressed.data.len);
+                defer allocator.free(message);
+
+                var fixed_writer = Io.Writer.fixed(message);
+                var message_writer = Writer.init(&fixed_writer);
+
+                try message_writer.writeByte(@backingInt(compression_method));
+                try message_writer.writeInt(u32, @truncate(compressed.data.len + 9), .little); // compressed_size (INCLUDES the 9-byte header)
+                try message_writer.writeInt(u32, @truncate(self.body.len), .little); // uncompressed_size
+                try message_writer.writeAll(compressed.data);
+
+                const checksum = zity.cityHash128(message);
+
+                try writer.writeInt(u128, checksum, .little); // checksum
+                try writer.writeAll(message);
+            },
+        }
+    }
+
+    pub const TakeError = error{
+    InvalidFieldId,
+    InvalidCompressedSize,
+    InvalidChecksum
+    } || Reader.Error || Allocator.Error || CompressedData.DecompressError;
+
+    pub fn discard(reader: *Reader, revision: u64) TakeError!void {
+        if (revision >= 50264) {
+            _ = try reader.discardString(); // table_name
+        }
+
+        const checksum = try reader.takeInt(u128, .little);
+
+        // Peek without consuming the header.
+        const header = try reader.inner.peek(9);
+        const compressed_size = mem.readInt(u32, header[1..5], .little);
+
+        if (compressed_size < 9) return TakeError.InvalidCompressedSize;
+
+        // Includes the method, both sizes, and compressed body.
+        const packet = try reader.take(compressed_size);
+
+        const control_checksum = zity.cityHash128(packet);
+        if (checksum != control_checksum) return TakeError.InvalidChecksum;
+
+        _ = @as(CompressedData.CompressionMethod, @fromBackingInt(packet[0]));
+    }
+
+    pub fn take(allocator: Allocator, reader: *Reader, revision: u64) TakeError!@This() {
+        if (revision >= 50264) {
+            _ = try reader.takeString(); // table_name
+        }
+
+        const checksum = try reader.takeInt(u128, .little);
+
+        // Peek without consuming the header.
+        const header = try reader.inner.peek(9);
+        const compressed_size = mem.readInt(u32, header[1..5], .little);
+        const decompressed_size: usize = mem.readInt(u32, header[5..9], .little);
+
+        if (compressed_size < 9) return TakeError.InvalidCompressedSize;
+
+        // Includes the method, both sizes, and compressed body.
+        const packet = try reader.take(compressed_size);
+
+        const control_checksum = zity.cityHash128(packet);
+        if (checksum != control_checksum) return TakeError.InvalidChecksum;
+
+        const compression_method: CompressedData.CompressionMethod = @fromBackingInt(packet[0]);
+
+        const message = packet[9 .. @as(usize, compressed_size)];
+
+        switch (compression_method) {
+            .None => return .{ .body = try allocator.dupe(u8, message) },
+            .LZ4, .ZSTD => { 
+                const decompressed = try CompressedData.decompress(
+                allocator,
+                message,
+                decompressed_size,
+                compression_method,
+            );
+                return .{ .body = decompressed.data };
+            },
+        }
+    }
+
+    // todo: finish if needed (KSWA)
+    // pub fn deserialize(self: *@This()) Error![]Column {
+    //     var fixed_reader = Io.Reader.fixed(self.body);
+    //     var reader = Reader.init(&fixed_reader);
+    //
+    //     _ = try reader.takeVarInt(); // field: is_overflows
+    //     _ = try reader.takeInt(u8, .little);
+    //     _ = try reader.takeVarInt(); // field: bucket_num
+    //     _ = try reader.takeInt(i32, .little);
+    //     _ = try reader.takeVarInt(); // end of BlockInfo
+    //
+    //     const num_columns = try reader.takeVarInt();
+    //     const num_rows = try reader.takeVarInt();
+    //
+    //         // 3. For each column
+    //     for (0..num_columns) |_| {
+    //         const col_name = try reader.takeString();
+    //         const type_name = try reader.takeString();
+    //
+    //         if (mem.indexOf(u8, type_name, "LowCardinality")) {
+    //                 try writer.writeInt(u64, 1, .little);
+    //                 try writer.writeInt(u64, @intCast(0x0601), .little);
+    //
+    //                 try writer.writeInt(u64, col.lc_keys.count() + 1, .little);
+    //                 try writer.writeString("");
+    //
+    //                 for (col.lc_keys.keys()) |key| {
+    //                     try writer.writeString(key);
+    //                 }
+    //
+    //                 try writer.writeInt(u64, row_count, .little);
+    //         }
+    //         else if (mem.indexOf(u8, type_name, "Array")) {
+    //                 try writer.writeAll(col.array_offset.items);
+    //         }
+    //         else if (mem.indexOf(u8, type_name, "Map")) {
+    //                 try writer.writeAll(col.array_offset.items);
+    //                 try writer.writeAll(col.map_keys.items);
+    //         }
+    //         try writer.writeAll(col.data.items);
+    //     }
+    //
+    //     return aw.toOwnedSlice();
+    // }
+
+};
+
+pub const Progress = struct {
+    pub const Error = Reader.Error;
+    pub fn discard(reader: *Reader) Error!void {
+        _ = try reader.takeVarInt(); // rows
+        _ = try reader.takeVarInt(); // bytes
+        _ = try reader.takeVarInt(); // total_rows
+        _ = try reader.takeVarInt(); // written_rows
+        _ = try reader.takeVarInt(); // written_bytes
+        _ = try reader.takeVarInt(); // elapsed_ns
+    }
+};
+
+pub const TableColumns = struct {
+    pub const Error = Reader.Error;
+    pub fn discard(reader: *Reader) Error!void {
+        try reader.discardString();
+        try reader.discardString();
+    }
+};
+
+pub const Log = struct {
+    pub const Error = Reader.Error;
+    pub fn discard(reader: *Reader) Error!void {
+        // table_name - always empty
+        const table_name = try reader.takeString();
+        assert(std.mem.eql(u8, "", table_name));
+
+        const num_columns = try reader.takeVarInt();
+        assert(num_columns == Column.schema.len);
+
+        const num_rows = try reader.takeVarInt();
+
+        var i: u32 = 0;
+        while (i < num_rows) : (i += 1) {
+            // event_time
+            try reader.discardInt(u32);
+            // event_time_microseconds
+            try reader.discardInt(u32);
+            // host_name
+            try reader.discardString();
+            // query_id
+            try reader.discardString();
+            // thread_id
+            try reader.discardInt(u64);
+            // priority
+            try reader.discardInt(i8);
+            // source
+            try reader.discardString();
+            // text
+            try reader.discardString();
+        }
+    }
+};
+
+pub const ProfileInfo = struct {
+    pub const Error = Reader.Error;
+
+    pub fn discard(reader: *Reader, revision: u64) Error!void {
+        _ = try reader.takeVarInt();    // rows
+        _ = try reader.takeVarInt();    // blocks
+        _ = try reader.takeVarInt();    // bytes
+        try reader.discard(.limited(1));      // applied_limit
+        _ = try reader.takeVarInt();    // rows_before_limit
+        try reader.discard(.limited(1));      // obsolete
+
+        if (revision >= 54469) try reader.discard(.limited(1)); // applied_aggregation
+        if (revision >= 54469) _ = try reader.takeVarInt(); // rows_before_aggregation
+    }
+};
+
+pub const ProfileEvents = struct {
+    pub const Error = Reader.Error || Data.TakeError;
+
+    pub fn discard(reader: *Reader, revision: u64) Error!void {
+        try Data.discard(reader, revision);
+    }
+};
+
+pub const Exception = struct {
+    pub const Error = Reader.Error || ServerError.Error;
+
+    pub fn take(allocator: Allocator, reader: *Reader) Error!*ServerError {
+        const err_code = try reader.takeInt(u32, .little);
+        _ = try reader.takeString();
+        const msg = try reader.takeString();
+        const stack = try reader.takeString();
+
+        // todo: handle nested
+        _ = try reader.takeByte(); // has_nested
+
+        return try ServerError.init(
+        allocator,
+        ServerError.Code.fromInt(err_code),
+        msg,
+        if (stack.len > 0) stack else null,
+    );
     }
 };
 
@@ -181,7 +522,7 @@ test "sendHello: ensure correct encoding" {
     try ClientHello.write(&writer, username, password, database, application_name);
 
     const packet_type = try reader.takeVarInt();
-    try testing.expectEqual(@backingInt(packet.ClientPacket.Hello), packet_type);
+    try testing.expectEqual(@backingInt(protocol.ClientPacket.Hello), packet_type);
 
     const name = try reader.takeString();
     try testing.expectEqualStrings(application_name, name);
@@ -192,8 +533,8 @@ test "sendHello: ensure correct encoding" {
     const minor_version = try reader.takeVarInt();
     try testing.expectEqual(CLIENT_VERSION_MINOR, minor_version);
 
-    const protocol = try reader.takeVarInt();
-    try testing.expectEqual(PROTOCOL_VERSION, protocol);
+    const protocol_version = try reader.takeVarInt();
+    try testing.expectEqual(PROTOCOL_VERSION, protocol_version);
 
     const config_db_len = try reader.takeInt(u8, .little);
     try testing.expectEqual(database.len, config_db_len);
@@ -326,7 +667,7 @@ test "readServerHello: ensure correct decoding" {
     try writer.writeString(display);
     try writer.writeVarInt(version_patch);
 
-    var server_info = try ServerInfo.read(allocator, &reader);
+    var server_info = try ServerInfo.take(allocator, &reader);
     defer server_info.deinit(allocator);
 
     try testing.expectEqual(fixed_writer.end, fixed_reader.seek);

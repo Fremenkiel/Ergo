@@ -10,7 +10,6 @@ const assert = std.debug.assert;
 const ssl = @import("ssl");
 const TLS = ssl.TLS;
 
-const packet = @import("packet.zig");
 const protocol = @import("protocol.zig");
 
 const Error = @import("Error.zig");
@@ -63,7 +62,7 @@ opts: Opts,
 last_lsn: u64 = 0,
 last_timestamp: i64 = 0,
 
-server_status: packet.ServerPacket,
+server_status: protocol.ServerPacket,
 
 parser: Parser,
 

@@ -8,9 +8,7 @@ const StringHashMap = std.StringHashMap;
 
 const types = @import("types.zig");
 const protocol = @import("protocol.zig");
-const packet = @import("packet.zig");
 
-const Block = @import("Block.zig");
 const Column = @import("Column.zig");
 const CompressedData = @import("CompressedData.zig");
 const Writer = @import("Writer.zig");
@@ -61,25 +59,25 @@ pub fn addRow(b: *BulkInsert, values: []const Value) AddRowError!bool {
     return b.row_count >= batch_size;
 }
 
-pub const FlushError = Block.Error || CompressedData.Error;
+pub const FlushError = protocol.Data.SerializeError || protocol.Data.WriteError;
 
 pub fn flush(b: *BulkInsert, writer: *Writer) FlushError!void {
     if (b.row_count == 0) return;
 
-    try writer.writeVarInt(@backingInt(packet.ClientPacket.Data));
+    try writer.writeVarInt(@backingInt(protocol.ClientPacket.Data));
     try writer.writeString("");
 
-    const serialized_data = try Block.serialize(b.allocator, &b.columns, b.row_count);
-    defer b.allocator.free(serialized_data);
+    var data = try protocol.Data.serialize(b.allocator, &b.columns, b.row_count);
+    defer data.deinit(b.allocator);
 
-    try Block.writeBody(b.allocator, writer, serialized_data, .LZ4);
+    try data.write(b.allocator, writer, .LZ4);
 
     try writer.flush();
 
     b.reset();
 }
 
-pub const AddValueError = WriteVarIntToListError || ParseIp4ToBytesError || Io.Writer.Error;
+pub const AddValueError = Io.net.Ip4Address.ParseError || Io.net.Ip6Address.ParseError || Io.Writer.Error || Allocator.Error;
 
 fn addValue(b: *BulkInsert, column: *Column, value: Value) AddValueError!void {
     // Recursive element writes must retain access to column.data.
@@ -93,7 +91,10 @@ fn addValue(b: *BulkInsert, column: *Column, value: Value) AddValueError!void {
         column.offset_count += value.Array.len;
         try offset_writer.writer.writeInt(u64, column.offset_count, .little);
 
-        try b.addArray(column, value.Array);
+        for (value.Array) |entry| {
+            try b.addValue(column, entry);
+        }
+
         return;
     }
 
@@ -131,15 +132,10 @@ fn addValue(b: *BulkInsert, column: *Column, value: Value) AddValueError!void {
                 try map_keys_writer.writer.writeUleb128(key_ptr.*.len);
                 try map_keys_writer.writer.writeAll(key_ptr.*);
 
-                // try b.writeVarIntToList(&column.map_keys, key_ptr.*.len);
-                // try column.map_keys.appendSlice(b.allocator, key_ptr.*);
-
                 const res = v.get(key_ptr.*) orelse unreachable;
 
                 try data_writer.writer.writeUleb128(res.len);
                 try data_writer.writer.writeAll(res);
-                // try b.writeVarIntToList(&column.data, res.?.len);
-                // try column.data.appendSlice(b.allocator, res.?);
 
                 column.offset_count += 1;
             }
@@ -152,33 +148,13 @@ fn addValue(b: *BulkInsert, column: *Column, value: Value) AddValueError!void {
             try offset_writer.writer.writeInt(u64, column.offset_count, .little);
         },
         .IPv4 => |v| {
-            const ip_bytes = try parseIp4ToBytes(v);
-            try data_writer.writer.writeAll(&ip_bytes);
+            const ip = try Io.net.Ip4Address.parse(v, 0);
+            try data_writer.writer.writeInt(u32, std.mem.readInt(u32, &ip.bytes, .big), .little);
+        },
+        .IPv6 => |v| {
+            const ip = try Io.net.Ip6Address.parse(v, 0);
+            try data_writer.writer.writeAll(&ip.bytes);
         }
-    }
-}
-
-pub const WriteVarIntToListError = Allocator.Error;
-
-fn writeVarIntToList(b: *BulkInsert, list: *std.ArrayList(u8), value: u64) WriteVarIntToListError!void {
-    try list.ensureUnusedCapacity(b.allocator, 10);
-
-    var v = value;
-
-    while (v >= 0x80) : (v >>= 7) {
-        list.appendAssumeCapacity(
-            @as(u8, @truncate(v)) | 0x80,
-        );
-    }
-
-    list.appendAssumeCapacity(@intCast(v));
-}
-
-pub const AddArrayError = AddValueError;
-
-fn addArray(b: *BulkInsert, column: *Column, values: []const Value) AddArrayError!void {
-    for (values) |value| {
-        try b.addValue(column, value);
     }
 }
 
@@ -192,38 +168,6 @@ pub fn reset(b: *BulkInsert) void {
     b.row_count = 0;
 }
 
-pub const ParseIp4ToBytesError = error{
-InvalidCharacter,
-InvalidIP,
-};
-
-fn parseIp4ToBytes(ip: []const u8) ParseIp4ToBytesError![4]u8 {
-    var bytes: [4]u8 = undefined;
-    var current_octet: u16 = 0; // u16 prevents overflow when multiplying by 10
-    var index: u8 = 3;
-
-    for (ip) |c| {
-        switch (c) {
-            '.' => {
-                if (index < 0) return ParseIp4ToBytesError.InvalidIP;
-                bytes[index] = @as(u8, @intCast(current_octet));
-                current_octet = 0;
-                index -= 1;
-            },
-            '0'...'9' => {
-                current_octet = current_octet * 10 + (c - '0');
-                if (current_octet > 255) return ParseIp4ToBytesError.InvalidIP;
-            },
-            else => return ParseIp4ToBytesError.InvalidCharacter,
-        }
-    }
-
-    if (index != 0) return ParseIp4ToBytesError.InvalidIP;
-    bytes[0] = @as(u8, @intCast(current_octet));
-
-    return bytes;
-}
-
 pub const Value = union(enum) {
     UInt64: u64,
     String: []const u8,
@@ -233,4 +177,5 @@ pub const Value = union(enum) {
     Array: []const Value,
     Map: StringHashMap([]const u8),
     IPv4: []const u8,
+    IPv6: []const u8,
 };

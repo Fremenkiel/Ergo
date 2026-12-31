@@ -1,8 +1,14 @@
 # Ergo
 Postgres audit log 
 
-## refs
-https://github.com/lz4/lz4/archive/refs/heads/dev.zip
+## Dependencies
+
+Run `make deps` to download the required LZ4 and Zstd library sources into
+`deps/lz4` and `deps/zstd` (requires `curl` and `tar`). Only library sources,
+headers, and upstream licenses are extracted—no CLI tools, tests, or docs.
+Use `make deps-lz4` or `make deps-zstd` to download one library independently.
+Versions are pinned in `Makefile` and can be overridden with `LZ4_VERSION` and
+`ZSTD_VERSION`.
 
 ## Be avare
 Each LowCardinality insert can at max contain 65,536 unique column names.

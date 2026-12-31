@@ -6,26 +6,49 @@ const lz4 = @import("lz4");
 
 pub const Lz4 = @This();
 
-pub const Error = error{
+pub const CompressError = error{
 CompressionFailed
 } || Allocator.Error;
 
-pub fn compress(allocator: Allocator, data: []const u8) Error![]u8 {
+pub fn compress(allocator: Allocator, data: []const u8) CompressError![]u8 {
     const max_dst_size = lz4.LZ4_compressBound(@intCast(data.len));
     const compressed = try allocator.alloc(u8, @as(usize, @intCast(max_dst_size)));
     errdefer allocator.free(compressed);
 
-    const compressed_size = lz4.LZ4_compress_default(
+    const result = lz4.LZ4_compress_default(
         @ptrCast(data.ptr),
         @ptrCast(compressed.ptr),
         @intCast(data.len),
         @intCast(compressed.len),
     );
 
-    if (compressed_size <= 0) {
-        return Error.CompressionFailed;
+    if (result <= 0) {
+        std.log.err("LZ4 compression failed: {d}", .{result});
+        return CompressError.CompressionFailed;
     }
 
-    return allocator.realloc(compressed, @as(usize, @intCast(compressed_size)));
+    return allocator.realloc(compressed, @as(usize, @intCast(result)));
 }
 
+pub const DecompressError = error{
+DecompressionFailed
+} || Allocator.Error;
+
+pub fn decompress(allocator: Allocator, compressed: []const u8, max_dst_size: usize) DecompressError![]u8 {
+    const data = try allocator.alloc(u8, max_dst_size);
+    errdefer allocator.free(data);
+
+    const result = lz4.LZ4_decompress_safe(
+        @ptrCast(compressed.ptr),
+        @ptrCast(data.ptr),
+        @intCast(compressed.len),
+        @intCast(data.len),
+    );
+
+    if (result <= 0) {
+        std.log.err("LZ4 decompression failed: {d}", .{result});
+        return DecompressError.DecompressionFailed;
+    }
+
+    return allocator.realloc(data, @as(usize, @intCast(result)));
+}

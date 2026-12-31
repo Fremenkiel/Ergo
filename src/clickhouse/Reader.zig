@@ -33,6 +33,18 @@ pub fn takeString(self: *Reader) Error![]const u8 {
     return self.inner.take(len);
 }
 
+pub fn discardString(self: *Reader) Error!void {
+    const len = std.math.cast(
+        usize,
+        try self.takeVarInt(),
+    ) orelse return error.Overflow;
+
+    if (len > self.inner.buffer.len)
+        return error.StringTooLong;
+
+    _ = try self.inner.discard(.limited(len));
+}
+
 pub fn takeVarInt(self: *Reader) Error!u64 {
     return self.inner.takeLeb128(u64);
 }
@@ -49,8 +61,19 @@ pub fn takeInt(
     return self.inner.takeInt(T, endian);
 }
 
+pub fn discardInt(
+    self: *Reader,
+    comptime T: type
+) Error!void {
+    _ = try self.inner.discard(.limited(@sizeOf(T)));
+}
+
 pub fn take(self: *Reader, n: usize) Error![]u8 {
     return self.inner.take(n);
+}
+
+pub fn discard(self: *Reader, limit: Io.Limit) Error!void {
+    _ = try self.inner.discard(limit);
 }
 
 test "takeVarInt: ensure correct decoding" {

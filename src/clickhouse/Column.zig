@@ -42,3 +42,4 @@ pub fn init(name: []const u8, comptime type_str: []const u8, type_definition: ty
         .type = type_definition,
     };
 }
+
