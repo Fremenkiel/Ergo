@@ -2,12 +2,14 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
+const assert = std.debug.assert;
+
 const lz4 = @import("lz4");
 
 pub const Lz4 = @This();
 
 pub const CompressError = error{
-CompressionFailed
+CompressionFailed,
 } || Allocator.Error;
 
 pub fn compress(allocator: Allocator, data: []const u8) CompressError![]u8 {
@@ -31,11 +33,12 @@ pub fn compress(allocator: Allocator, data: []const u8) CompressError![]u8 {
 }
 
 pub const DecompressError = error{
-DecompressionFailed
+DecompressionFailed,
+UnexpectedDecompressedSize,
 } || Allocator.Error;
 
-pub fn decompress(allocator: Allocator, compressed: []const u8, max_dst_size: usize) DecompressError![]u8 {
-    const data = try allocator.alloc(u8, max_dst_size);
+pub fn decompress(allocator: Allocator, compressed: []const u8, dst_size: usize) DecompressError![]u8 {
+    const data = try allocator.alloc(u8, dst_size);
     errdefer allocator.free(data);
 
     const result = lz4.LZ4_decompress_safe(
@@ -50,5 +53,7 @@ pub fn decompress(allocator: Allocator, compressed: []const u8, max_dst_size: us
         return DecompressError.DecompressionFailed;
     }
 
-    return allocator.realloc(data, @as(usize, @intCast(result)));
+    if (result != dst_size) return DecompressError.UnexpectedDecompressedSize;
+
+    return data;
 }

@@ -21,7 +21,7 @@ allocator: Allocator,
 
 columns: [10]Column = Column.schema,
 
-row_count: usize,
+row_count: usize = 0,
 
 compression_method: CompressedData.CompressionMethod,
 
@@ -30,7 +30,6 @@ allocator: Allocator
     ) BulkInsert {
     return .{
         .allocator = allocator,
-        .row_count = 0,
         .compression_method = .LZ4,
     };
 }

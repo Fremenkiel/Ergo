@@ -130,7 +130,6 @@ pub fn stream(w: *WalStream, shutdown_event: *Io.Event) StreamError!void {
                     std.log.debug("Got error: {s}", .{@errorName(err)});
                     try w.connection_manager.reportDisconnectAndWait();
                     try w.postgres_client.reconnect();
-                    // try self.pg_client.startFlow(read_timeout_ms);
                     std.log.info("connection regained\n", .{});
                     continue;
                 }
@@ -157,32 +156,6 @@ pub fn stream(w: *WalStream, shutdown_event: *Io.Event) StreamError!void {
                         try w.log_array.append(w.allocator, transaction);
                     }
                 }
-                // if (response) |*tx| {
-                //     if (tx.rows.items.len > 0) {
-                //         // Test hook
-                //         if (self.is_test) {
-                //             var marker_idx: ?usize = null;
-                //             for (tx.rows.items, 0..) |*row, i| {
-                //                 if (std.mem.eql(u8, "public.test_sync_marker", row.table_name)) {
-                //                     marker_idx = i;
-                //                     break;
-                //                 }
-                //             }
-                //
-                //             if (marker_idx) |idx| {
-                //                 _ = tx.rows.orderedRemove(idx);
-                //                 try std.Io.File.stdout().writeStreamingAll(self.io, sync_marker_str);
-                //                 try Io.File.stdout().writeStreamingAll(self.io, "\n");
-                //
-                //                 try shutdown_event.wait(self.io);
-                //             }
-                //         }
-                //
-                //         const transaction = try tx.copy(self.allocator);
-                //         try self.log_array.append(self.allocator, transaction);
-                //     }
-                // }
-
             },
             postgres.ServerPacket.Keepalive => {},
             postgres.ServerPacket.CopyDone => {},
