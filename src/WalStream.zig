@@ -1,7 +1,7 @@
 const std = @import("std");
 const mem = std.mem;
-const testing = std.testing;
 const posix = std.posix;
+const log = std.log;
 
 const Io = std.Io;
 const Allocator = mem.Allocator;
@@ -13,7 +13,7 @@ const test_hooks = @import("test_hooks.zig");
 const clickhouse = @import("clickhouse/root.zig");
 
 const ConnectionManager = @import("ConnectionManager.zig");
-const Transaction = @import("Transaction.zig");
+const Transaction = @import("audit/Transaction.zig");
 
 pub const sync_marker_str = "SYNC_MARKER_REACHED";
 pub const submit_marker_str = "CH_DATA_SUBMITTED_MARKER";
@@ -127,10 +127,10 @@ pub fn stream(w: *WalStream, shutdown_event: *Io.Event) StreamError!void {
                     continue; 
                 },
                 else => {
-                    std.log.debug("Got error: {s}", .{@errorName(err)});
+                    log.err("WAL read err: {s}", .{@errorName(err)});
                     try w.connection_manager.reportDisconnectAndWait();
                     try w.postgres_client.reconnect();
-                    std.log.info("connection regained\n", .{});
+                    log.info("connection regained\n", .{});
                     continue;
                 }
             }
@@ -147,7 +147,7 @@ pub fn stream(w: *WalStream, shutdown_event: *Io.Event) StreamError!void {
                 if (w.status != .CopyData) w.status = .CopyData;
 
                 if (response) |*tx| {
-                    if (tx.rows.items.len > 0) {
+                    if (tx.changes.items.len > 0) {
                         if (w.transaction_received_barrier) |barrier| {
                             try barrier.reach(w.io, shutdown_event);
                         }
@@ -184,6 +184,8 @@ pub fn flush(w: *WalStream) FlushError!void {
     //     try Io.File.stdout().writeStreamingAll(self.io, "\n");
     // }
 }
+
+const testing = std.testing;
 
 // test "WalStream: read and parse correctly" {
 //     const allocator = testing.allocator;

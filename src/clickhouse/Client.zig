@@ -21,7 +21,8 @@ const Column = @import("Column.zig");
 const CompressedData = @import("CompressedData.zig");
 const BulkInsert = @import("BulkInsert.zig");
 const ServerError = @import("ServerError.zig");
-const Transaction = @import("../Transaction.zig");
+const Transaction = @import("../audit/Transaction.zig");
+const RowChange = @import("../audit/RowChange.zig");
 const Reader = @import("Reader.zig");
 const Stream = @import("Stream.zig");
 const Value = BulkInsert.Value;
@@ -210,7 +211,7 @@ pub fn writeLog(c: *Client, transactions: []Transaction) WriteLogError!void {
         return err;
     };
 
-    for (transactions) |transaction| for (transaction.rows.items) |row| {
+    for (transactions) |transaction| for (transaction.changes.items) |row| {
             try c.insertRow(row, transaction.meta);
     };
 
@@ -280,7 +281,7 @@ pub fn startInsert(c: *Client) StartInsertError!void {
 
 pub const InsertRowError = Allocator.Error || BulkInsert.AddRowError || FlushError;
 
-pub fn insertRow(c: *Client, row: Transaction.Row, meta: Transaction.Meta) !void {
+pub fn insertRow(c: *Client, row: RowChange, meta: Transaction.Meta) !void {
     var primary_keys: StringHashMap([]const u8) = .init(c.allocator);
     defer primary_keys.deinit();
 
@@ -297,11 +298,11 @@ pub fn insertRow(c: *Client, row: Transaction.Row, meta: Transaction.Meta) !void
     defer new_values.deinit();
 
     for (row.columns.items) |col| {
-        const column_name = col.column_name;
+        const column_name = col.column.name;
         const old_value = col.old_value;
         const new_value = col.new_value;
 
-        if (col.is_key) {
+        if (col.column.is_key) {
             if (old_value) |val| {
                 try primary_keys.put(column_name, val);
             } else if (new_value) |val| {
@@ -504,13 +505,13 @@ test "writeLog" {
     defer audit_log.deinit(allocator);
     try audit_log.ensureUnusedCapacity(allocator, 4);
 
-    var rows: std.ArrayList(Transaction.Row) = .empty;
+    var rows: std.ArrayList(RowChange) = .empty;
     // todo: redo this, owner deinit (KSWA)
-    // deinit through types.Transaction
+    // deinit through Transaction
 
     try rows.ensureUnusedCapacity(allocator, 4);
 
-    var columns: std.ArrayList(Transaction.ColumnChange) = .empty;
+    var columns: std.ArrayList(RowChange.ColumnChange) = .empty;
     defer columns.deinit(allocator);
 
     rows.appendAssumeCapacity(.{ .table_name = try allocator.dupe(u8, "test.addresses"), .action = .insert, .columns = columns, });
@@ -526,7 +527,7 @@ test "writeLog" {
                 .user_id = try allocator.dupe(u8, "42"),
                 .ip_address = try allocator.dupe(u8, "192.168.1.50"),
             },
-            .rows = rows,
+            .changes = rows,
         },
     });
     defer for (audit_log.items) |*item| item.deinit(allocator);
@@ -562,22 +563,22 @@ test "insertRow ensure correct insertion" {
     .{});
     defer client.deinit();
 
-    var rows: std.ArrayList(Transaction.Row) = .empty;
+    var rows: std.ArrayList(RowChange) = .empty;
     defer {
         for (rows.items) |*row| allocator.free(row.table_name);
         rows.deinit(allocator);
     }
 
     {
-        var columns = [_]Transaction.ColumnChange{
-            .{ .column_name = "id", .new_value = "1", .old_value = "1", .has_changes = false, .is_key = true },
-            .{ .column_name = "address_line_1", .new_value = "1 Apple Park Way", .old_value = "Googleplex", .has_changes = true, .is_key = false },
-            .{ .column_name = "postal_code", .new_value = "95014", .old_value = "94043", .has_changes = true, .is_key = false },
-            .{ .column_name = "city", .new_value = "Cupertino", .old_value = "Mountain View", .has_changes = true, .is_key = false },
+        var columns = [_]RowChange.ColumnChange{
+            .{ .column = .{ .name = "id", .is_key = true }, .new_value = "1", .old_value = "1", .has_changes = false },
+            .{ .column = .{ .name = "address_line_1", .is_key = false }, .new_value = "1 Apple Park Way", .old_value = "Googleplex", .has_changes = true },
+            .{ .column = .{ .name = "postal_code", .is_key = false }, .new_value = "95014", .old_value = "94043", .has_changes = true },
+            .{ .column = .{ .name = "city", .is_key = false }, .new_value = "Cupertino", .old_value = "Mountain View", .has_changes = true },
         };
 
         // todo: finish this (KSWA)
-        const row: Transaction.Row = .{
+        const row: RowChange = .{
             .table_name = try allocator.dupe(u8, "public.addresses"),
             .action = .update,
             .columns = .fromOwnedSlice(&columns),
@@ -587,15 +588,15 @@ test "insertRow ensure correct insertion" {
     }
 
     {
-        var columns = [_]Transaction.ColumnChange{
-            .{ .column_name = "id", .new_value = null, .old_value = "1", .has_changes = true, .is_key = true },
-            .{ .column_name = "address_line_1", .new_value = null, .old_value = "1 Apple Park Way", .has_changes = true, .is_key = false },
-            .{ .column_name = "postal_code", .new_value = null, .old_value = "95014", .has_changes = true, .is_key = false },
-            .{ .column_name = "city", .new_value = null, .old_value = "Cupertino", .has_changes = true, .is_key = false },
-            .{ .column_name = "country", .new_value = null, .old_value = "US", .has_changes = true, .is_key = false },
+        var columns = [_]RowChange.ColumnChange{
+            .{ .column = .{ .name = "id", .is_key = true }, .new_value = null, .old_value = "1", .has_changes = true },
+            .{ .column = .{ .name = "address_line_1", .is_key = false }, .new_value = null, .old_value = "1 Apple Park Way", .has_changes = true },
+            .{ .column = .{ .name = "postal_code", .is_key = false }, .new_value = null, .old_value = "95014", .has_changes = true },
+            .{ .column = .{ .name = "city", .is_key = false }, .new_value = null, .old_value = "Cupertino", .has_changes = true },
+            .{ .column = .{ .name = "country", .is_key = false }, .new_value = null, .old_value = "US", .has_changes = true },
         };
 
-        const row: Transaction.Row = .{
+        const row: RowChange = .{
             .table_name = try allocator.dupe(u8, "public.addresses"),
             .action = .delete,
             .columns = .fromOwnedSlice(&columns),
@@ -605,15 +606,15 @@ test "insertRow ensure correct insertion" {
     }
 
     {
-        var columns = [_]Transaction.ColumnChange{
-            .{ .column_name = "id", .new_value = "1", .old_value = null, .has_changes = true, .is_key = true },
-            .{ .column_name = "address_line_1", .new_value = "1 Apple Park Way", .old_value = null, .has_changes = true, .is_key = false },
-            .{ .column_name = "postal_code", .new_value = "95014", .old_value = null, .has_changes = true, .is_key = false },
-            .{ .column_name = "city", .new_value = "Cupertino", .old_value = null, .has_changes = true, .is_key = false },
-            .{ .column_name = "country", .new_value = "US", .old_value = null, .has_changes = true, .is_key = false },
+        var columns = [_]RowChange.ColumnChange{
+            .{ .column = .{ .name = "id", .is_key = true }, .new_value = "1", .old_value = null, .has_changes = true },
+            .{ .column = .{ .name = "address_line_1", .is_key = false }, .new_value = "1 Apple Park Way", .old_value = null, .has_changes = true },
+            .{ .column = .{ .name = "postal_code", .is_key = false }, .new_value = "95014", .old_value = null, .has_changes = true },
+            .{ .column = .{ .name = "city", .is_key = false }, .new_value = "Cupertino", .old_value = null, .has_changes = true },
+            .{ .column = .{ .name = "country", .is_key = false }, .new_value = "US", .old_value = null, .has_changes = true, },
         };
 
-        const row: Transaction.Row = .{
+        const row: RowChange = .{
             .table_name = try allocator.dupe(u8, "public.locations"),
             .action = .insert,
             .columns = .fromOwnedSlice(&columns),
@@ -634,7 +635,7 @@ test "insertRow ensure correct insertion" {
     }
 
     var transactions = [_]Transaction{
-        .{ .meta = meta, .rows = rows },
+        .{ .meta = meta, .changes = rows },
     };
 
     try client.writeLog(&transactions);

@@ -66,8 +66,7 @@ pub fn read(r: *Reader) Error!Message {
     if (payload_length > r.max_payload_size)
     return Error.MessageTooLarge;
 
-    if (payload_length == 0)
-    return .{
+    if (payload_length == 0) return .{
         .type = message_type,
         .data = &.{}
     };

@@ -53,13 +53,19 @@ const t = @import("t.zig");
 const phantom = @import("phantom");
 const TestProcess = @import("testing/test_process.zig").TestProcess;
 
+test {
+    _ = @import("schema.zig");
+    _ = @import("audit/Transaction.zig");
+    _ = @import("audit/RowChange.zig");
+    _ = @import("postgres/Parser.zig");
+}
+
 test "test:main:beforeAll" {
     testing.refAllDecls(@This());
 
     _ = @import("clickhouse/root.zig");
     // _ = @import("postgres/root.zig");
     // _ = @import("ConnectionManager.zig");
-    // _ = @import("Transaction.zig");
     // _ = @import("Stdout.zig");
     // _ = @import("types.zig");
     // _ = @import("WalStream.zig");

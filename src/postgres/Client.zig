@@ -16,7 +16,7 @@ const Error = @import("Error.zig");
 const Parser = @import("Parser.zig");
 const Stream = @import("Stream.zig");
 const SASL = @import("Sasl.zig");
-const Transaction = @import("../Transaction.zig");
+const Transaction = @import("../audit/Transaction.zig");
 const Reader = @import("Reader.zig");
 const Writer = @import("Writer.zig");
 
@@ -158,16 +158,15 @@ TransactionStateUnknown,
 pub fn readWAL(c: *Client) !?Transaction {
     try c.ensureStream();
 
-    var transaction: ?Transaction = null;
+    var transaction: Transaction = .empty;
 
     while(true) {
         const msg = c.reader.read() catch |err| {
             switch (err) {
                 Stream.ReadWithTimeoutError.ConnectionTimedOut => {
-                    if (transaction == null) {
-                        return err;
-                    }
-                    continue; 
+                    if (c.server_status == .XLogData) continue;
+
+                    return err;
                 },
                 else => return err,
             }
@@ -188,8 +187,6 @@ pub fn readWAL(c: *Client) !?Transaction {
 
                         c.server_status = .XLogData;
 
-                        if (transaction == null) transaction = .empty;
-
                         const start_lsn = mem.readInt(u64, msg.data[1..9][0..8], .big);
                         const server_timestamp = mem.readInt(i64, msg.data[17..25][0..8], .big);
 
@@ -201,23 +198,23 @@ pub fn readWAL(c: *Client) !?Transaction {
 
                         if (parse_response) |res| {
                             if (res.data) |row| {
-                                try transaction.?.rows.append(c.allocator, row);
+                                try transaction.changes.append(c.allocator, row);
                             }
 
                             if (res.xid) |xid| {
-                                transaction.?.meta.transaction_id = xid;
+                                transaction.meta.transaction_id = xid;
                             }
 
                             if (res.user_id) |user_id| {
-                                transaction.?.meta.user_id = user_id;
+                                transaction.meta.user_id = user_id;
                             }
 
                             if (res.ip_address) |ip_address| {
-                                transaction.?.meta.ip_address = ip_address;
+                                transaction.meta.ip_address = ip_address;
                             }
 
                             if (res.timestamp) |timestamp| {
-                                transaction.?.meta.event_time = timestamp;
+                                transaction.meta.event_time = timestamp;
                             }
 
                             if (res.last_lsn) |lsn| {
@@ -226,7 +223,9 @@ pub fn readWAL(c: *Client) !?Transaction {
 
                                     try protocol.StandbyStatusUpdate.write(c.writer.inner, lsn, server_timestamp);
 
-                                    return transaction.?;
+                                    c.server_status = .ReadyForQuery;
+
+                                    return transaction;
                                 }
                             } else {
                                 if (start_lsn > c.last_lsn) {

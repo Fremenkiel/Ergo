@@ -1,20 +1,22 @@
 const std = @import("std");
+const log = std.log;
 
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
-const testing = std.testing;
+const ArrayList = std.ArrayList;
 
 const assert = std.debug.assert;
 
 const Timestamp = @import("types.zig").Timestamp;
-const Transaction = @import("../Transaction.zig");
+const schema = @import("../schema.zig");
+const RowChange = @import("../audit/RowChange.zig");
 
 pub const Parser = @This();
 
 allocator: mem.Allocator,
 
-registry: std.hash_map.HashMap(u32, Table, std.hash_map.AutoContext(u32), 80),
+registry: std.hash_map.HashMap(u32, schema.Table, std.hash_map.AutoContext(u32), 80),
 
 pub fn init(allocator: mem.Allocator) @This() {
     return .{
@@ -33,7 +35,7 @@ pub fn deinit(self: *@This()) void {
 pub const Error = error{
 InvalidMessage,
 InvalidMapType,
-} || Io.Reader.Error || Io.Reader.DelimiterError || InitContextColumnsError || TupleDataError;
+} || Io.Reader.Error || Io.Reader.DelimiterError || RowChange.ColumnChange.Error || TupleDataError;
 
 pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
     var response: Response = .empty; 
@@ -46,72 +48,53 @@ pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
 
     switch (msg_type) {
         'B' => {
-            // final lsn
-            _ = try reader.takeInt(u64, .big);
-
-            // timestamp
-            _ = try reader.takeInt(u64, .big);
+            _ = try reader.takeInt(u64, .big); // final lsn
+            _ = try reader.takeInt(u64, .big); // timestamp
 
             response.xid = try reader.takeInt(u32, .big);
 
             return response;
         },
         'C' => {
-            // flags
-            _ = try reader.takeByte();
-
-            // lsn of commit
-            _ = try reader.takeInt(u64, .big);
+            _ = try reader.takeByte(); // flags
+            _ = try reader.takeInt(u64, .big); // lsn of commit
 
             response.last_lsn = try reader.takeInt(u64, .big);
             response.timestamp = Timestamp.decode(try reader.takeInt(u64, .big));
 
             return response;
         },
-        'R' => {
-            // Relation: send before any insert or update
+        'R' => { // Relation: send before any insert or update
             const rel_id = try reader.takeInt(u32, .big);
 
             const namespace = try reader.takeDelimiter(0);
-            if (namespace == null) {
-                return Error.InvalidMessage;
-            }
+            if (namespace == null) return Error.InvalidMessage;
 
             const rel_name = try reader.takeDelimiter(0);
-            if (rel_name == null) {
-                return Error.InvalidMessage;
-            }
+            if (rel_name == null) return Error.InvalidMessage;
 
-            const repl_ident = try reader.takeByte();
-            _ = repl_ident;
+            _ = try reader.takeByte(); // repl_ident
 
             const num_columns = try reader.takeInt(u16, .big);
 
-            var columns: Columns = .empty;
+            var columns: ArrayList(schema.Column) = .empty;
+            try columns.ensureUnusedCapacity(p.allocator, num_columns);
 
             var i: u16 = 0;
             while (i < num_columns) : (i += 1) {
                 const flag = try reader.takeByte();
 
-                // col name
-                const column_name = try reader.takeDelimiter(0);
-                if (column_name == null) {
-                    return Error.InvalidMessage;
-                }
+                const column_name = try reader.takeDelimiter(0); // col
+                if (column_name == null) return Error.InvalidMessage;
 
-                // type_id
-                _ = try reader.takeInt(u32, .big);
-
-                // typemod
-                _ = try reader.takeInt(u32, .big);
+                _ = try reader.takeInt(u32, .big); // type_id
+                _ = try reader.takeInt(u32, .big); // typemod
 
                 try columns.append(p.allocator, .{ .name = try p.allocator.dupe(u8, column_name.?), .is_key = flag == 1 });
             }
 
             var existing_reg = p.registry.fetchRemove(rel_id);
-            if (existing_reg) |*kv| {
-                kv.value.deinit(p.allocator);
-            }
+            if (existing_reg) |*kv| kv.value.deinit(p.allocator);
 
             try p.registry.put(rel_id, .{
                 .namespace = try p.allocator.dupe(u8, namespace.?),
@@ -126,16 +109,16 @@ pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
             const rel_id = try reader.takeInt(u32, .big);
             const tuple_type = try reader.takeByte();
 
-            if (tuple_type != 'N') {
-                std.debug.print("Error: Received insert with invalid tuple type: {c}\n", .{tuple_type});
-            }
+            if (tuple_type != 'N') log.err("Received insert with invalid tuple type: {c}\n", .{tuple_type});
 
             if (p.registry.get(rel_id)) |table| {
-                const columns = try initContextColumns(p.allocator, table);
+                const columns = try RowChange.ColumnChange.initWithTable(p.allocator, table);
 
-                response.data = try .init(p.allocator, table.namespace, table.name, .insert, try p.parseTupleData(&reader, columns, .Insert));
+                try parseTupleData(p.allocator, &reader, columns.items, .Insert);
+
+                response.data = try .init(p.allocator, table.namespace, table.name, .insert, columns);
             } else {
-                std.log.err("Received insert for unknown relation ID {d}\n", .{rel_id});
+                log.err("Received insert for unknown relation ID {d}\n", .{rel_id});
             }
 
             return response;
@@ -145,58 +128,55 @@ pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
             var tuple_type = try reader.takeByte();
 
             if (p.registry.get(rel_id)) |table| {
-                var columns = try initContextColumns(p.allocator, table);
+                const columns = try RowChange.ColumnChange.initWithTable(p.allocator, table);
 
                 if (tuple_type == 'O' or tuple_type == 'K') {
-                    columns = try p.parseTupleData(&reader, columns, .UpdateOld);
+                    try parseTupleData(p.allocator, &reader, columns.items, .UpdateOld);
 
                     tuple_type = try reader.takeByte();
                 }
 
                 if (tuple_type == 'N') {
-                    response.data = try .init(p.allocator, table.namespace, table.name, .update, try p.parseTupleData(&reader, columns, .UpdateNew));
+                    try parseTupleData(p.allocator, &reader, columns.items, .UpdateNew);
+                    response.data = try .init(p.allocator, table.namespace, table.name, .update, columns);
                 } else {
-                    std.debug.print("Error: Expected 'N', got '{c}'\n", .{tuple_type});
+                    log.err("Expected 'N', got '{c}'\n", .{tuple_type});
                 }
             } else {
-                std.debug.print("Error: Received update for unknown relation ID {d}\n", .{rel_id});
+                log.err("Received update for unknown relation ID {d}\n", .{rel_id});
             }
 
             return response;
         },
         'D' => {
             const rel_id = try reader.takeInt(u32, .big);
-
             const tuple_type = try reader.takeByte();
 
             if (p.registry.get(rel_id)) |table| {
-                const columns = try initContextColumns(p.allocator, table);
+                const columns = try RowChange.ColumnChange.initWithTable(p.allocator, table);
                 if (tuple_type == 'O' or tuple_type == 'K') {
-                    response.data = try .init(p.allocator, table.namespace, table.name, .delete, try p.parseTupleData(&reader, columns, .Delete));
+                    try parseTupleData(p.allocator, &reader, columns.items, .Delete);
+                    response.data = try .init(p.allocator, table.namespace, table.name, .delete, columns);
                 } else {
-                    std.debug.print("Error: Expected 'O' or 'K', got '{c}'\n", .{tuple_type});
+                    log.err("Expected 'O' or 'K', got '{c}'\n", .{tuple_type});
                 }
             } else {
-                std.debug.print("Error: Received delete for unknown relation ID {d}\n", .{rel_id});
+                log.err("Received delete for unknown relation ID {d}\n", .{rel_id});
             }
 
             return response;
         },
         'M' => {
-            const flags = try reader.takeByte();
-            const lsn = try reader.takeInt(u64, .big);
+            _ = try reader.takeByte(); // flags
+            _ = try reader.takeInt(u64, .big); // lsn
 
             const prefix = try reader.takeDelimiter(0);
-            if (prefix == null) {
-                return Error.InvalidMessage;
-            }
+            if (prefix == null) return Error.InvalidMessage;
 
             const content_len = try reader.takeInt(u32, .big);
 
             const content = try reader.take(content_len);
 
-            _ = flags;
-            _ = lsn;
             if (mem.eql(u8, prefix.?, "ergo_meta")) {
                 var it = mem.splitAny(u8, content, ",");
 
@@ -228,6 +208,7 @@ pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
 
                 const check_str = try p.allocator.print("{s}: \"{s}\", {s}: \"{s}\"", .{user_id_key, user_id_value, ip_address_key, ip_address_value});
                 defer p.allocator.free(check_str);
+
                 assert(mem.eql(u8, check_str, content));
 
                 response.user_id = try p.allocator.dupe(u8, user_id_value);
@@ -237,22 +218,15 @@ pub fn parse(p: *Parser, payload: []const u8) Error!?Response {
             return response;
         },
         'Y' => {
-            // XID
-            _ = try reader.takeInt(i32, .big);
-
-            // OID
-            _ = try reader.takeInt(i32, .big);
-
-            // namespace
-            _ = try reader.takeDelimiter(0);
-
-            // data type name
-            _ = try reader.takeDelimiter(0);
+            _ = try reader.takeInt(i32, .big); // XID
+            _ = try reader.takeInt(i32, .big); // OID
+            _ = try reader.takeDelimiter(0); // namespace
+            _ = try reader.takeDelimiter(0); // data type name
 
             return response;
         },
         else => {
-            std.debug.print("Unknown pgoutput message type: {c}\n", .{msg_type});
+            log.err("Unknown pgoutput message type: {c}\n", .{msg_type});
         }
     }
 
@@ -265,14 +239,14 @@ UnknownTupleFormat
 } || Io.Reader.Error || Allocator.Error;
 
 // todo: consolidate with row action (KSWA)
-fn parseTupleData(p: *@This(), reader: *Io.Reader, columns: std.ArrayList(Transaction.ColumnChange), action: Action) TupleDataError!std.ArrayList(Transaction.ColumnChange) {
+fn parseTupleData(allocator: Allocator, reader: *Io.Reader, columns: []RowChange.ColumnChange, action: Action) TupleDataError!void {
     const num_columns = try reader.takeInt(u16, .big);
 
-    if (num_columns > columns.items.len) {
+    if (num_columns > columns.len) {
         return TupleDataError.ColumnMismatch;
     }
 
-    for (columns.items) |*col| {
+    for (columns) |*col| {
         const col_type = try reader.takeByte();
 
         switch (col_type) {
@@ -286,8 +260,8 @@ fn parseTupleData(p: *@This(), reader: *Io.Reader, columns: std.ArrayList(Transa
                 const col_len = try reader.takeInt(u32, .big);
 
                 const val_raw = try reader.take(col_len);
-                const val = try p.allocator.dupe(u8, val_raw);
-                errdefer p.allocator.free(val);
+                const val = try allocator.dupe(u8, val_raw);
+                errdefer allocator.free(val);
 
                 switch (action) {
                     .Insert => {
@@ -298,9 +272,7 @@ fn parseTupleData(p: *@This(), reader: *Io.Reader, columns: std.ArrayList(Transa
                         col.new_value = val;
 
                         if ((col.old_value == null) != (col.new_value == null) or 
-                    (col.old_value != null and col.new_value != null and !std.mem.eql(u8, col.old_value.?, col.new_value.?))) {
-                            col.has_changes = true;
-                        }
+                        (col.old_value != null and col.new_value != null and !std.mem.eql(u8, col.old_value.?, col.new_value.?))) col.has_changes = true;
                     },
                     .UpdateOld => {
                         col.old_value = val;
@@ -314,12 +286,10 @@ fn parseTupleData(p: *@This(), reader: *Io.Reader, columns: std.ArrayList(Transa
             else => return TupleDataError.UnknownTupleFormat,
         }
     }
-
-    return columns;
 }
 
 pub const Response = struct {
-    data: ?Transaction.Row,
+    data: ?RowChange,
     last_lsn: ?u64,
     timestamp: ?Io.Timestamp,
     xid: ?u32,
@@ -342,29 +312,7 @@ pub const Response = struct {
         if (self.ip_address) |ip_address| allocator.free(ip_address);
         self.ip_address = null;
 
-        if (self.data) |*entry| {
-            entry.deinit(allocator);
-        }
-    }
-};
-
-pub const Columns = std.ArrayList(struct {
-    name: []const u8,
-    is_key: bool,
-});
-
-pub const Table = struct {
-    namespace: []const u8,
-    name: []const u8,
-    columns: Columns,
-
-    pub fn deinit(self: *@This(), allocator: mem.Allocator) void {
-        for (self.columns.items) |*col| { allocator.free(col.name); }
-        self.columns.clearAndFree(allocator);
-        self.columns.deinit(allocator);
-
-        allocator.free(self.namespace);
-        allocator.free(self.name);
+        if (self.data) |*entry| entry.deinit(allocator);
     }
 };
 
@@ -375,34 +323,13 @@ const Action = enum(u8) {
     Delete,
 };
 
-const InitContextColumnsError = Allocator.Error;
-
-fn initContextColumns(allocator: Allocator, table_def: Table) InitContextColumnsError!std.ArrayList(Transaction.ColumnChange) {
-    var columns: std.ArrayList(Transaction.ColumnChange) = .empty;
-    errdefer {
-        columns.clearAndFree(allocator);
-        columns.deinit(allocator);
-    }
-
-    try columns.ensureUnusedCapacity(allocator, table_def.columns.items.len);
-
-    for (table_def.columns.items) |col| {
-        columns.appendAssumeCapacity(.{
-            .is_key = col.is_key,
-            .column_name = try allocator.dupe(u8, col.name),
-            .old_value = null,
-            .new_value = null,
-            .has_changes = false,
-        });
-    }
-
-    return columns;
-}
+const testing = std.testing;
 
 // used for testing
 fn setupParser(allocator: mem.Allocator) !Parser {
-    var cols: Columns = .empty;
+    var cols: ArrayList(schema.Column) = .empty;
     try cols.ensureUnusedCapacity(allocator, 6);
+
     try cols.append(allocator, .{ .name = try allocator.dupe(u8, "id"), .is_key = true });
     try cols.append(allocator, .{ .name = try allocator.dupe(u8, "address_line_1"), .is_key = true });
     try cols.append(allocator, .{ .name = try allocator.dupe(u8, "address_line_2"), .is_key = true });
@@ -410,7 +337,7 @@ fn setupParser(allocator: mem.Allocator) !Parser {
     try cols.append(allocator, .{ .name = try allocator.dupe(u8, "city"), .is_key = true });
     try cols.append(allocator, .{ .name = try allocator.dupe(u8, "country"), .is_key = true });
 
-    var registry = std.AutoHashMap(u32, Table).init(allocator);
+    var registry = std.AutoHashMap(u32, schema.Table).init(allocator);
     try registry.put(16390, .{
         .namespace = try allocator.dupe(u8, "public"),
         .name = try allocator.dupe(u8, "addresses"),
@@ -571,12 +498,12 @@ test "parsePgOutput: maps INSERT correctly" {
     const country = result.?.data.?.columns.items[5];
 
     // Column names
-    try testing.expectEqualStrings("id", id.column_name);
-    try testing.expectEqualStrings("address_line_1", address_line_1.column_name);
-    try testing.expectEqualStrings("address_line_2", address_line_2.column_name);
-    try testing.expectEqualStrings("postal_code", postal_code.column_name);
-    try testing.expectEqualStrings("city", city.column_name);
-    try testing.expectEqualStrings("country", country.column_name);
+    try testing.expectEqualStrings("id", id.column.name);
+    try testing.expectEqualStrings("address_line_1", address_line_1.column.name);
+    try testing.expectEqualStrings("address_line_2", address_line_2.column.name);
+    try testing.expectEqualStrings("postal_code", postal_code.column.name);
+    try testing.expectEqualStrings("city", city.column.name);
+    try testing.expectEqualStrings("country", country.column.name);
 
     // Changed columns
     try testing.expectEqual(true, id.has_changes);
@@ -647,12 +574,12 @@ test "parsePgOutput: maps UPDATE correctly" {
     const country = result.?.data.?.columns.items[5];
 
     // Column names
-    try testing.expectEqualStrings("id", id.column_name);
-    try testing.expectEqualStrings("address_line_1", address_line_1.column_name);
-    try testing.expectEqualStrings("address_line_2", address_line_2.column_name);
-    try testing.expectEqualStrings("postal_code", postal_code.column_name);
-    try testing.expectEqualStrings("city", city.column_name);
-    try testing.expectEqualStrings("country", country.column_name);
+    try testing.expectEqualStrings("id", id.column.name);
+    try testing.expectEqualStrings("address_line_1", address_line_1.column.name);
+    try testing.expectEqualStrings("address_line_2", address_line_2.column.name);
+    try testing.expectEqualStrings("postal_code", postal_code.column.name);
+    try testing.expectEqualStrings("city", city.column.name);
+    try testing.expectEqualStrings("country", country.column.name);
 
     // Changed columns
     try testing.expectEqual(false, id.has_changes);
@@ -719,12 +646,12 @@ test "parsePgOutput: maps DELETE correctly" {
     const country = result.?.data.?.columns.items[5];
 
     // Column names
-    try testing.expectEqualStrings("id", id.column_name);
-    try testing.expectEqualStrings("address_line_1", address_line_1.column_name);
-    try testing.expectEqualStrings("address_line_2", address_line_2.column_name);
-    try testing.expectEqualStrings("postal_code", postal_code.column_name);
-    try testing.expectEqualStrings("city", city.column_name);
-    try testing.expectEqualStrings("country", country.column_name);
+    try testing.expectEqualStrings("id", id.column.name);
+    try testing.expectEqualStrings("address_line_1", address_line_1.column.name);
+    try testing.expectEqualStrings("address_line_2", address_line_2.column.name);
+    try testing.expectEqualStrings("postal_code", postal_code.column.name);
+    try testing.expectEqualStrings("city", city.column.name);
+    try testing.expectEqualStrings("country", country.column.name);
 
     // Changed columns
     try testing.expectEqual(true, id.has_changes);
@@ -801,20 +728,20 @@ test "parseTupleData: correct parsing of input" {
     var parser = try setupParser(allocator);
     defer parser.deinit();
 
-    const columns = try initContextColumns(allocator, parser.registry.get(16390).?);
-
-    var result = try parser.parseTupleData(&reader, columns, .Insert);
+    var columns = try RowChange.ColumnChange.initWithTable(allocator, parser.registry.get(16390).?);
     defer {
-        for (result.items) |*col| { col.deinit(allocator); }
-        result.deinit(allocator);
+        for (columns.items) |*col| col.deinit(allocator);
+        columns.deinit(allocator);
     }
 
-    try testing.expectEqualStrings("1", result.items[0].new_value.?);
-    try testing.expectEqualStrings("1 Apple Park Way", result.items[1].new_value.?);
-    try testing.expectEqual(null, result.items[2].new_value);
-    try testing.expectEqualStrings("95014", result.items[3].new_value.?);
-    try testing.expectEqualStrings("Cupertino", result.items[4].new_value.?);
-    try testing.expectEqualStrings("US", result.items[5].new_value.?);
+    try parseTupleData(allocator, &reader, columns.items, .Insert);
+
+    try testing.expectEqualStrings("1", columns.items[0].new_value.?);
+    try testing.expectEqualStrings("1 Apple Park Way", columns.items[1].new_value.?);
+    try testing.expectEqual(null, columns.items[2].new_value);
+    try testing.expectEqualStrings("95014", columns.items[3].new_value.?);
+    try testing.expectEqualStrings("Cupertino", columns.items[4].new_value.?);
+    try testing.expectEqualStrings("US", columns.items[5].new_value.?);
 }
 
 test "clear: ensure context correctly" {
